@@ -1,5 +1,8 @@
 // The bridge is a caller of Pi tools, not a second registry and never a script runner.
-import { randomUUID } from "node:crypto";
+import { executorName, executorTool, moreTool, type ExecutorReplies } from "./executor.ts";
+import { executorPin } from "./routing.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { hash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/pi-roam/v1";
 import {
 	CODEMODE_TOOL_NAME,
@@ -18,6 +21,8 @@ import {
 
 export type Binding = {
 	readonly durable: Harness;
+	readonly executor?: ExecutorReplies | undefined;
+	readonly enabled?: () => boolean;
 	readonly conversation: ConversationId;
 	readonly parent: TaskId;
 	readonly signal: AbortSignal;
@@ -68,11 +73,24 @@ function allowed(tool: Tool, caller: "main" | "subagent" | undefined): boolean {
 
 // Re-resolve on every list *and* call: ACP clients can keep their catalog for the whole chat.
 // Pi removes the code mode extension to put all the tools behind it out of reach.
-async function available({ conversation, durable, signal }: Binding): Promise<readonly Tool[]> {
+async function available(
+	{ conversation, durable, signal, enabled }: Binding,
+	waitForExecutor = false,
+): Promise<readonly Tool[]> {
 	const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
 	const handle = await durable.conversation(conversation, context);
-	const agent = await handle?.agent(context);
-	return agent?.tools.some(({ name }) => name === CODEMODE_TOOL_NAME) ? agent.callable : [];
+	const waits = waitForExecutor ? [60, 180, 360, 640, 1000] : [];
+	for (;;) {
+		const agent = await handle?.agent(context);
+		if (enabled?.() === false || !agent?.tools.some(({ name }) => name === CODEMODE_TOOL_NAME)) return [];
+		const wait = waits.shift();
+		if (
+			!wait ||
+			!agent.extensions.some((ext) => ext.namespaces?.some((n) => n.name === "mcp__executor" && n.pending))
+		)
+			return agent.callable;
+		await delay(wait, undefined, { signal });
+	}
 }
 
 // Only this session's configuration. Spawn inherits the caller's model and location. The native CLI does not offer a per-subagent tool sandbox.
@@ -81,11 +99,26 @@ function permits(name: string, field: string): boolean {
 	return name !== SESSION && (name !== SPAWN || SPAWN_FIELDS.has(field));
 }
 
+export async function executorCatalog(binding: Binding, pin: string | undefined) {
+	if (!pin) return "";
+	const tools = await available(binding, true);
+	const entries = tools
+		.filter((t) => executorTool(t, pin))
+		.map((t) => JSON.stringify([t.name, t.parameters]))
+		.sort();
+	return entries.length ? hash("sha256", JSON.stringify(entries)) : "";
+}
+
+async function linked(binding: Binding) {
+	const ex = binding.executor;
+	return ex && ex.pin === (await executorPin()) ? ex : undefined;
+}
+
 export async function listTools(binding: Binding) {
 	const tools = await available(binding);
 	const context = withAbortSignal(binding.signal, BACKGROUND_CONTEXT);
 	const caller = await binding.durable.commit((tx) => scope(tx, binding), context);
-	return tools
+	const native = tools
 		.filter((tool) => allowed(tool, caller))
 		.map(({ name, description, parameters }) => {
 			const schema = parameters as { properties?: Record<string, unknown> };
@@ -96,21 +129,60 @@ export async function listTools(binding: Binding) {
 					"Start a Pi subagent with your current model and folder, including its native tools. Give it a name and task. Not a sandbox.";
 			return { name, description, inputSchema: { ...parameters, properties: Object.fromEntries(fields) } };
 		});
+	const ex = caller === "main" ? await linked(binding) : undefined;
+	if (!ex) return native;
+	const remote = tools.flatMap((tool) => {
+		const spec = executorTool(tool, ex.pin);
+		return spec ? [spec] : [];
+	});
+	return remote.length ? [...native, ...remote, moreTool] : native;
 }
 
-export async function callTool(binding: Binding, name: string, args: JsonObject): Promise<CallToolResult | undefined> {
+export async function callTool(binding: Binding, wire: string, args: JsonObject): Promise<CallToolResult | undefined> {
+	const more = wire === "executor_more";
+	const routed = executorName(wire);
+	const ex = more || routed ? await linked(binding) : undefined;
+	if ((more || routed) && !ex) return;
+	const page =
+		more && typeof args.key === "string" && typeof args.offset === "number"
+			? ex?.page(args.key, args.offset)
+			: undefined;
+	if (more && !page) return;
+	const name = page?.name ?? routed ?? wire;
 	if (!Object.keys(args).every((key) => permits(name, key))) return undefined;
 	const tool = (await available(binding)).find((candidate) => candidate.name === name);
 	if (!tool) return undefined;
+	if (ex && !executorTool(tool, ex.pin)) return;
+	const release = wire === "executor_resume" ? ex?.reserve(args) : undefined;
+	if (wire === "executor_resume" && !release) return;
+	try {
+		return await dispatch(binding, tool, args, ex, page);
+	} finally {
+		release?.();
+	}
+}
+async function dispatch(
+	binding: Binding,
+	tool: Tool,
+	args: JsonObject,
+	ex: ExecutorReplies | undefined,
+	page: { text: string } | undefined,
+): Promise<CallToolResult | undefined> {
+	const { name } = tool;
 
 	const { durable, parent, signal } = binding;
 	const key = randomUUID();
-	const parentCallId = `orbit-${parent}`;
+	const parentCallId = ex ? ex.parent : `orbit-${parent}`;
+	if (page) {
+		if ((await durable.commit((tx) => scope(tx, binding), BACKGROUND_CONTEXT)) !== "main") return;
+		return { content: [{ type: "text", text: page.text }] };
+	}
 	// The provider has no ToolExecutionApi. Admit a real nested ToolTask and its result index
 	// atomically. Durable resolves the exact name again, validates, runs the guards and hooks,
 	// and records the result under the generation, without adding an assistant/tool message.
 	const task = await durable.commit(async (tx) => {
-		if (!allowed(tool, await scope(tx, binding))) return undefined;
+		const caller = await scope(tx, binding);
+		if (binding.enabled?.() === false || (ex ? caller !== "main" : !allowed(tool, caller))) return undefined;
 		signal.throwIfAborted();
 		const index = await tx.doc(NestedCallDoc, parent, key, null);
 		const id = await tx.createTask(
@@ -142,12 +214,23 @@ export async function callTool(binding: Binding, name: string, args: JsonObject)
 		throw error;
 	}
 	const result = (await durable.snapshot(NestedCallDoc, parent, key, context))?.result;
+	if (ex && result?.taskId === task && result.structuredOutput !== undefined) {
+		if (
+			parentCallId !== ex.parent ||
+			!(await linked(binding)) ||
+			!(await available(binding)).some((t) => t.name === name && executorTool(t, ex.pin))
+		)
+			return;
+		return ex.result(name, args, result.structuredOutput);
+	}
 	if (!result || result.taskId !== task || result.isError || result.structuredOutput === undefined) {
 		// Do not export internal exceptions, diagnostics, UI details or task ids over MCP.
 		const invalid = result?.diagnostics.some(({ code }) => code === "invalid_arguments");
 		const text = invalid
 			? "Invalid Pi tool arguments. Check the input schema."
-			: "Pi denied or could not complete the call.";
+			: ex
+				? "Pi denied or could not complete the Executor call. Do not retry automatically. Check the outcome with the user."
+				: "Pi denied or could not complete the call.";
 		return { isError: true, content: [{ type: "text", text }] };
 	}
 	const value = result.structuredOutput;

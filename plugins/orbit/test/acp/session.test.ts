@@ -104,3 +104,37 @@ it(
 		assert.fail("child still running after the adapter exited");
 	},
 );
+
+it("does not relay private URLs or credential-shaped diagnostics to the transcript", async () => {
+	const { wordsOf } = await import("../../acp/protocol-parse.ts");
+	for (const line of [
+		"go to https://login.invalid/authorize?state=sample",
+		"Authorization: Bearer example",
+		"api_key=sample",
+		"[200 characters omitted] example",
+	]) {
+		assert.match(wordsOf(new Error("closed"), line), /diagnostic hidden/);
+	}
+	assert.match(wordsOf(new Error("Basic example"), ""), /diagnostic hidden/);
+	assert.equal(wordsOf(new Error("closed"), "missing CLI"), "The agent ended: missing CLI");
+});
+
+it("reasserts the requested permission before another prompt after a mode-only event", async (t) => {
+	const file = fileURLToPath(new URL("../fixtures/fake-agent.ts", import.meta.url));
+	const chat = new AgentChat({
+		folder,
+		agent: "claude",
+		open: async () => pipeTo(process.execPath, [file, "default"], { cwd: folder, env: {} }),
+	});
+	t.after(() => chat.close());
+	await chat.start();
+	const choice = { model: "a", mode: "default", effort: undefined };
+	await chat.choose(choice);
+	chat.prompt([{ type: "text", text: "change mode" }]);
+	assert.equal((await chat.next())?.kind, "end");
+	assert.throws(() => chat.prompt([{ type: "text", text: "mode" }]), /permission mode/);
+	await chat.choose(choice);
+	chat.prompt([{ type: "text", text: "mode" }]);
+	assert.deepEqual(await chat.next(), { kind: "text", text: "default" });
+	assert.equal((await chat.next())?.kind, "end");
+});

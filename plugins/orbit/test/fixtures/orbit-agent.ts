@@ -73,7 +73,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 			const { tools } = await rpc("tools/list");
 			const tool = "pi__agent_to_agent__messages__list";
 			if (question.includes("Child fixture")) {
-				if (tools?.some(({ name }) => name === tool || name === "pi__subagents__tools__spawn"))
+				if (
+					tools?.some(
+						({ name }) => name === tool || name === "pi__subagents__tools__spawn" || name.startsWith("executor_"),
+					)
+				)
 					throw new Error("excess authority");
 				text += "child scope OK";
 			} else {
@@ -82,6 +86,52 @@ for await (const line of createInterface({ input: process.stdin })) {
 				const listed = JSON.parse(answer.content![0].text);
 				if (!Array.isArray(listed.sessions)) throw new Error("bad session list");
 				text += "messaging ready";
+				if (question.startsWith("Executor ")) {
+					const names = tools?.map((t) => t.name) ?? [];
+					if (
+						names.includes("executor_execute") ||
+						names.includes("executor_unrelated") ||
+						names.some((n) => n.startsWith("mcp__"))
+					)
+						throw new Error("exposed private tool");
+					if (!names.includes("executor_capy")) {
+						const attempt = await rpc("tools/call", {
+							name: "executor_capy",
+							arguments: { operation: "captains.list" },
+						}).then(
+							() => true,
+							() => false,
+						);
+						if (attempt) throw new Error("stale access");
+						text += " / unavailable";
+					} else {
+						const op =
+							question === "Executor read"
+								? "captains.list"
+								: question === "Executor pause"
+									? "tasks.get"
+									: "threads.rename";
+						try {
+							const response = await rpc(
+								"tools/call",
+								question === "Executor resume"
+									? {
+											name: "executor_resume",
+											arguments: { requestId: "held", response: { action: "accept" } },
+										}
+									: { name: "executor_capy", arguments: { operation: op } },
+							);
+							if (response.content?.[0]?.text.includes("Executor paused")) text += " / paused";
+							if (
+								response.content?.[0]?.text.includes("confirmed") &&
+								!JSON.stringify(response).includes("never disclose")
+							)
+								text += " / confirmed";
+						} catch {
+							text += " / denied";
+						}
+					}
+				}
 				if (openCode && question === "Check native options.") {
 					text += ` / ${model.currentValue} / ${effort.currentValue} / ${mode.currentValue}`;
 					if (process.argv.includes("--dangerously-skip-permissions")) throw new Error("Unexpected bypass");

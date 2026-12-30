@@ -275,7 +275,7 @@ export class AgentChat {
 		this.#cancelled = Math.max(this.#cancelled, this.#inFlight);
 		if (turn !== undefined) {
 			for (const step of this.#steps.values()) step.asks?.answer(undefined);
-			await this.#link.connection?.agent
+			const cancelled = this.#link.connection?.agent
 				.notify(methods.agent.session.cancel, { sessionId: this.session })
 				.catch(() => {});
 			let timer: NodeJS.Timeout | undefined;
@@ -283,7 +283,7 @@ export class AgentChat {
 				timer = setTimeout(() => resolve("late"), STOP_MS);
 			});
 
-			if ((await Promise.race([turn, late])) === "late") {
+			if ((await Promise.race([Promise.all([cancelled, turn]), late])) === "late") {
 				this.close();
 				await turn;
 			}
@@ -324,7 +324,8 @@ export class AgentChat {
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 			case "agent_thought_chunk":
-				if (this.#turn && update.sessionUpdate === "agent_message_chunk" && update.content.type === "image")
+				if (!this.#turn) return;
+				if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "image")
 					this.#picture(update.content);
 				if (update.content.type === "text" && update.content.text !== "")
 					this.#tell({
@@ -336,6 +337,11 @@ export class AgentChat {
 			case "tool_call_update":
 				if (this.#turn && (update.sessionUpdate === "tool_call" || this.#steps.has(update.toolCallId)))
 					this.#step(update);
+				return;
+			case "current_mode_update":
+				this.#options = this.#options.map((option) =>
+					option.id === "mode" ? { ...option, value: update.currentModeId } : option,
+				);
 				return;
 			case "config_option_update":
 				this.#options = optionsOf(update.configOptions);
@@ -404,6 +410,7 @@ export class AgentChat {
 
 	#ask({ toolCall, options }: RequestPermissionRequest): Promise<RequestPermissionResponse> {
 		if (this.#turn === undefined || this.rejectAll) return Promise.resolve({ outcome: { outcome: "cancelled" } });
+		if (this.#steps.get(toolCall.toolCallId)?.asks) return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		const step = this.#step(toolCall);
 		if (this.#allowAll) {
 			const answer = grant(options);

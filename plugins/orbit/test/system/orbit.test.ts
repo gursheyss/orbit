@@ -1,3 +1,6 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { McpServerKind } from "@earendil-works/pi-roam/v1/mcp";
+import { fakeExecutor } from "../fixtures/hosted.ts";
 import { it } from "node:test";
 import assert from "node:assert/strict";
 import { cp, mkdtemp, writeFile, readFile, rm, mkdir } from "node:fs/promises";
@@ -6,6 +9,8 @@ import { join } from "node:path";
 import {
 	BACKGROUND_CONTEXT as context,
 	idOf,
+	Request,
+	RequestInbox,
 	sessionOf,
 	ThingsList,
 	Workspace,
@@ -21,7 +26,7 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { CodingAgentKind } from "../../contract.ts";
 
 it(
-	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents, titles, images, YOLO and OpenCode variants",
+	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents, titles, images, YOLO, OpenCode and hosted Executor grants and approvals",
 	{ timeout: 90_000 },
 	async (t) => {
 		const plugin = fileURLToPath(new URL("../../", import.meta.url));
@@ -252,9 +257,67 @@ it(
 		await check(0, 11, "Check permission flag.", " / normal / resumed");
 		await permission("orbit-yolo", true);
 		await check(0, 12, "Check permission flag.", " / YOLO / resumed");
+		const hosted = await fakeExecutor();
+		t.after(hosted.close);
+		const serverId = await server.host.root(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			return (
+				await makeThing(
+					things,
+					McpServerKind,
+					{ workspace, by, name: "executor", input: { transport: { kind: "http", url: hosted.url } } },
+					ctx,
+				)
+			).thing;
+		}, context);
+		await connection.root(async (ctx) => {
+			const ref = await ctx.get(McpServerKind.contract, { workspace, thing: serverId });
+			await until(withTicks(ref, "read")!.status, (v) => v.kind === "connected", within("fixture MCP ready", ctx));
+		}, context);
+		const settings = join(dir, ".config/pi/orbit.json");
+		await mkdir(join(dir, ".config/pi"), { recursive: true });
+		await writeFile(settings, JSON.stringify({ executorServer: serverId }));
+		await check(3, 3, "Executor read", " / confirmed");
+		await check(2, 3, "Executor read", " / confirmed");
+		await connection.root(async (ctx) => {
+			const place = await ctx.get(Workspace, { workspace: sessions[2] });
+			await withTicks(place, "hide")!.hideThing({ thing: serverId, shown: false }, ctx);
+		}, context);
+		await check(2, 4, "Executor read", " / unavailable");
+		await check(3, 4, "Verify subagent.", " / subagent");
+		async function approve(choice: string, revoke = false, resume = false) {
+			await connection.root(async (ctx) => {
+				const inbox = await ctx.get(RequestInbox, {});
+				for (let n = 0; n < 80; n++) {
+					const { rows } = await inbox.actionablePage({ limit: 5 }, ctx);
+					if (rows.length) {
+						const row = rows[0]!;
+						const input = JSON.stringify(row.input);
+						assert.ok(input.includes(resume ? "Read fixture task?" : "threads.rename"));
+						if (resume) assert.ok(input.includes("accept"));
+						if (revoke) await writeFile(settings, JSON.stringify({ executorServer: uuidv7() }));
+						const card = await ctx.get(Request, { request: row.request });
+						await withTicks(card, "respond")!.answer({ answer: { choice } }, ctx);
+						return;
+					}
+					await delay(70);
+				}
+				assert.fail("Missing approval for Executor");
+			}, context);
+		}
+		await Promise.all([check(0, 13, "Executor write", " / denied"), approve("deny")]);
+		assert.deepEqual(hosted.calls, ["captains.list", "captains.list"]);
+		await Promise.all([check(0, 14, "Executor write", " / confirmed"), approve("once")]);
+		await check(0, 15, "Executor pause", " / paused");
+		await Promise.all([check(0, 16, "Executor resume", " / denied"), approve("deny", false, true)]);
+		await Promise.all([check(0, 17, "Executor resume", " / confirmed"), approve("once", false, true)]);
+		await check(0, 18, "Executor resume", " / denied");
+		await Promise.all([check(0, 19, "Executor write", " / denied"), approve("once", true)]);
+		await check(0, 20, "Executor read", " / unavailable");
+		assert.deepEqual(hosted.calls, ["captains.list", "captains.list", "threads.rename", "tasks.get", "resume"]);
 		await writeFile(config, "{broken");
 		await permission("default");
-		await check(0, 13, "Check permission flag.", " / normal / resumed");
+		await check(0, 21, "Check permission flag.", " / normal / resumed");
 		await expectTitle(0, "One");
 		await expectTitle(2, "Understanding maple leaves");
 		await rm(config);

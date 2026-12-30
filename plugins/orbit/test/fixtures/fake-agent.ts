@@ -101,6 +101,11 @@ const answers = {
 			update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } });
 			return { stopReason: "end_turn" };
 		}
+		if (text === "change mode") {
+			mode = "plan";
+			update(sessionId, { sessionUpdate: "current_mode_update", currentModeId: mode });
+			return { stopReason: "end_turn" };
+		}
 		if (text === "mode") {
 			update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: mode } });
 			return { stopReason: "end_turn" };

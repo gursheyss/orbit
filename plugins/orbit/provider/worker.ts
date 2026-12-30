@@ -50,7 +50,9 @@ import {
 import { startOf } from "../acp/long-text.ts";
 import { AGENT_TITLES } from "../acp/agents.ts";
 import { localProgram } from "../acp/local.ts";
-import { chooseProfile } from "./routing.ts";
+import { executorGate, ExecutorReplies } from "./executor.ts";
+import { executorCatalog, type Binding } from "./bridge-tools.ts";
+import { chooseProfile, executorPin } from "./routing.ts";
 import { createBridge } from "./bridge.ts";
 import { machinePipe } from "../acp/machine.ts";
 import { AgentChat, type Step } from "../acp/chat-client.ts";
@@ -66,6 +68,7 @@ const OUTPUT_MAX = 50_000;
 
 type Desk = {
 	activity?: () => void;
+	enabled: Map<string, () => boolean>;
 	context: Context;
 	session: string;
 	requests: Map<
@@ -84,11 +87,14 @@ type Kept = {
 	readonly scope: string;
 	readonly chat: AgentChat;
 	readonly nativeYolo: boolean;
+	readonly executor: ExecutorReplies | undefined;
+	readonly catalog: string;
 	idle: NodeJS.Timeout | undefined;
 };
 
 export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): void {
 	const desk: Desk = {
+		enabled: new Map(),
 		context: BACKGROUND_CONTEXT,
 		session: "",
 		requests: new Map(),
@@ -100,6 +106,7 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 	const steps = new Map<string, Step>();
 	const learn = new Map<string, (model: string, size: number) => void>();
 	const agents = new Map<string, AgentName>();
+	const { enabled } = desk;
 	const told = new Set<string>();
 
 	contribute(host, "gursh.orbit.desk", (part) => {
@@ -137,8 +144,10 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 		thingHarness(part, CodingAgentKind, (things) => {
 			learn.clear();
 			agents.clear();
+			enabled.clear();
 			for (const { thing, ref } of things) {
 				agents.set(thing, ref.agent.value);
+				enabled.set(thing, () => ref.state.value.kind === "live" && ref.bridge.value === "on");
 				learn.set(thing, (model, size) => {
 					const what = `${thing}/${model}/${size}`;
 					if (told.has(what)) return;
@@ -157,6 +166,10 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 				again: againWhen([settings], inUse),
 				tools: inUse(settings.value) ? [stepTool(steps, agents), imageTool(steps)] : [],
 				hooks: [
+					executorGate(agents, (conversation, provider) => {
+						const kept = chats.get(`${conversation}/${provider}`);
+						return kept?.parent !== undefined && enabled.get(provider)?.() ? kept.executor : undefined;
+					}),
 					hook(GenerationTask, {
 						beforeRequest: async ({ messages }, api, context) => {
 							const { model } = await api.agent(context);
@@ -233,11 +246,29 @@ function provider(
 				);
 			const nativeYolo = launch.agent === "antigravity" && launch.mode === "default" && launch.nativeYolo === true;
 			let kept = chats.get(key);
+			const binding: Binding = {
+				durable: harness.durable,
+				enabled: () => desk.enabled.get(launch.thing)?.() === true,
+				conversation: conversationId(conversation),
+				parent,
+				signal: desk.context.abortSignal ?? AbortSignal.any([]),
+			};
+			const active = kept?.parent === parent && kept?.bridge;
+			const pin = active ? kept?.executor?.pin : launch.bridge === "on" ? await executorPin() : undefined;
+			const catalog = active ? kept!.catalog : await executorCatalog(binding, pin);
+			const executor =
+				catalog && pin
+					? kept?.scope === scope && kept.executor?.pin === pin && kept.catalog === catalog && saved
+						? kept.executor
+						: new ExecutorReplies(pin)
+					: undefined;
 
 			if (
 				kept !== undefined &&
 				(kept.scope !== scope ||
 					kept.nativeYolo !== nativeYolo ||
+					kept.executor?.pin !== executor?.pin ||
+					kept.catalog !== catalog ||
 					Boolean(kept.bridge) !== (launch.bridge === "on") ||
 					(!saved && kept.chat.heard > 0 && !kept.chat.working && !kept.chat.peek()))
 			) {
@@ -274,18 +305,14 @@ function provider(
 					interruptedThrough: saved?.interruptedThrough,
 				});
 				chat.heard = saved?.heard ?? 0;
-				kept = { chat, scope, bridge, nativeYolo, idle: undefined };
+				kept = { chat, scope, bridge, nativeYolo, executor, catalog, idle: undefined };
 				chats.set(key, kept);
 			}
 			const { chat } = kept;
 			if (kept.bridge && kept.parent !== parent) {
 				kept.parent = parent;
-				kept.release = kept.bridge.activate({
-					durable: harness.durable,
-					conversation: conversationId(conversation),
-					parent,
-					signal: desk.context.abortSignal ?? AbortSignal.any([]),
-				});
+				kept.executor?.beginTurn();
+				kept.release = kept.bridge.activate({ ...binding, executor: kept.executor });
 			}
 			clearTimeout(kept.idle);
 			{

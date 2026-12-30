@@ -353,3 +353,17 @@ it("fails closed on deactivation, abort and close", async (t) => {
 	bridge.close();
 	assert.throws(() => bridge.activate(binding));
 });
+
+it("withdraws a disabled provider's cached tools even within an active generation", async (t) => {
+	const { bridge, binding, seen } = await fixture(t);
+	let enabled = true;
+	bridge.activate({ ...binding, enabled: () => enabled });
+	await post(bridge, call(READ, { doc: "allowed" }));
+	enabled = false;
+	assert.match(await (await post(bridge, call(READ, { doc: "refused" }))).text(), /-32602/);
+	const list = (await (await post(bridge, { ...ping, method: "tools/list" })).json()) as {
+		result: { tools: unknown[] };
+	};
+	assert.deepEqual(list.result.tools, []);
+	assert.deepEqual(seen, ["allowed"]);
+});

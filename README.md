@@ -3,6 +3,8 @@
 A local Pi Roam 1.12 plugin for OpenCode, Claude Code and two separately signed-in Antigravity CLI profiles. Based on the MIT-licensed `geminixiang/pi-roam-plugins` ACP plugin at `79cc40a` plus local two-profile changes. Separate plugin ID, contracts, provider names, tools and storage; no Pi core changes. The original license is retained. The bridge and assignment logic are new. No dependency on a fork of Pi.
 
 - [Connection, permissions and rollback](plugins/orbit/README.md)
+- [Hosted Executor and Capy](plugins/orbit/README.md#hosted-executor-and-capy)
+- [T3 Code comparison and remaining differences](T3-COMPARISON.md)
 - [Optional supported gateway routes and native Pi Responses provider](GATEWAY.md)
 
 ## Local development
@@ -11,7 +13,7 @@ Use Node 26.15.1 or later. `npm ci --ignore-scripts`, then `npm run setup` insta
 
 Install the absolute `plugins/orbit` folder from Pi's Plugins page; wait until all Orbit turns are idle before Apply. Reloading a worker can interrupt an active ACP request. See the upgrade notes below before updating an existing install. Global Settings → New here → Orbit ACP is the sign-in boundary. New providers require a person. Keep the old ones until you verify the new ones.
 
-With a local Chromium install, set `CHROMIUM_BIN` to the browser executable and run `ORBIT_BROWSER=1 sh scripts/verify.sh`. It also opens the temporary Pi in a clean browser, verifies the image viewer and mode picker, then closes the browser and server. The simulated harness exercises both profile assignments, inter-session messaging, a Pi subagent, switching to Claude and back, OpenCode model-specific reasoning and Build/Plan, and changing bridge settings across resume. `npm run check` and `npm test` run the non-browser checks under Node 26.
+With a local Chromium install, set `CHROMIUM_BIN` to the browser executable and run `ORBIT_BROWSER=1 sh scripts/verify.sh`. It also opens the temporary Pi in a clean browser, verifies the image viewer and mode picker, then closes the browser and server. The simulated harness exercises both profile assignments, inter-session messaging, a Pi subagent, switching to Claude and back, OpenCode model-specific reasoning and Build/Plan, changing bridge settings across resume, and a test HTTP Executor server with grants, denial, one-time approval, paused interactions and mid-approval revocation. `npm run check` and `npm test` run the non-browser checks under Node 26.
 
 ## Optional diagnostics (not part of the offline suite)
 

@@ -63,5 +63,13 @@ export function detailOf(call: ToolCallUpdate): string {
 export function wordsOf(error: unknown, stderr: string): string {
 	const said = error instanceof Error ? error.message : String(error);
 	const last = stderr.trim().split("\n").at(-1) ?? "";
-	return /closed|EPIPE|ended/i.test(said) && last !== "" ? `The agent ended: ${last}` : said;
+	const detail = /closed|EPIPE|ended/i.test(said) && last !== "" ? `The agent ended: ${last}` : said;
+	const sensitive =
+		/(?:https?:\/\/|\b(?:bearer|basic)\s+\S|(?:authorization|api[_-]?key|password|access[_-]?token|refresh[_-]?token|client[_-]?secret)["']?\s*[:=]|\b(?:sk-|ghp_|gho_|github_pat_|ya29\.|xox[baprs]-)\S+)/i;
+	if (
+		sensitive.test(detail) ||
+		(detail.startsWith("The agent ended:") && stderr.startsWith("[") && stderr.includes("characters omitted]"))
+	)
+		return "Agent diagnostic hidden: it may contain a sign-in link or private data. Check the CLI on this device.";
+	return detail;
 }

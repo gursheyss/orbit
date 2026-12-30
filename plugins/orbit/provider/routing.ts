@@ -95,3 +95,12 @@ export async function profileStatus(): Promise<Record<Profile, number>> {
 		.get()!;
 	return { first: Number(counts.first), second: Number(counts.second) };
 }
+
+export async function executorPin(): Promise<string | undefined> {
+	try {
+		const id: unknown = JSON.parse(await readFile(join(homedir(), ".config/pi/orbit.json"), "utf8"))?.executorServer;
+		return typeof id === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ? id : undefined;
+	} catch {
+		return undefined;
+	}
+}

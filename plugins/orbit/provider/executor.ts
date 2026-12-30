@@ -1,0 +1,259 @@
+import { hash, randomUUID } from "node:crypto";
+import { type RequestId } from "@earendil-works/pi-roam/v1";
+import {
+	CODEMODE_TOOL_NAME,
+	hook,
+	ToolTask,
+	RequestSettled,
+	raiseAsAgents,
+	withRequestInvocation,
+	type CallToolResult,
+	type JsonObject,
+	type Tool,
+} from "@earendil-works/pi-roam/v1/worker";
+import { PermissionRequest } from "./contract.ts";
+import type { AgentName } from "../acp/types.ts";
+import { executorPin } from "./routing.ts";
+
+const prefix = "mcp__executor__";
+const advertised = new Map([
+	[
+		"search",
+		"Find operations on Pi's hosted Executor (including Capy). Use this connection instead of signing into another CLI. Use executor_describe then executor_call.",
+	],
+	["describe", "Look up Executor operations by exact path from executor_search, including complete argument types."],
+	[
+		"call",
+		"Use Pi's hosted Executor to call an app operation by exact path. Prefer a single call. Pi asks a person before actions. If paused, show the approval or input request to the user; never repeat the action.",
+	],
+	[
+		"capy",
+		"Access Capy through Pi's signed-in Executor. Call with {} for operations or use executor_search with namespace capy. Never repeat a paused operation.",
+	],
+	[
+		"resume",
+		"Continue only a pending request returned here. A person must approve an answer. For an approval URL, have them respond there first and supply only requestId. Never repeat the original action.",
+	],
+]);
+const reads = new Set([
+	"captains.list",
+	"captains.get",
+	"captains.crew",
+	"threads.list",
+	"threads.get",
+	"messages.list",
+	"tasks.list",
+	"tasks.get",
+	"tasks.messages",
+	"folders.threads",
+	"folders.list",
+	"docks.list",
+]);
+function isRecord(item: unknown): item is JsonObject {
+	return !!item && typeof item === "object" && !Array.isArray(item);
+}
+export function executorName(wire: string) {
+	if (!wire.startsWith("executor_")) return;
+	const key = wire.slice("executor_".length);
+	return advertised.has(key) ? prefix + key : undefined;
+}
+export function executorTool(tool: Tool, pin: string | undefined) {
+	if (!pin || !("thing" in tool) || tool.thing !== pin || !tool.name.startsWith(prefix)) return;
+	const key = tool.name.slice(prefix.length);
+	const description = advertised.get(key);
+	if (description) return { name: `executor_${key}`, description, inputSchema: tool.parameters };
+}
+export function readOnly(name: string, args: JsonObject) {
+	if (name === prefix + "search" || name === prefix + "describe") return true;
+	if (name === prefix + "capy")
+		return Object.keys(args).length === 0 || (typeof args.operation === "string" && reads.has(args.operation));
+	if (name !== prefix + "call" || !isRecord(args.calls)) return false;
+	const path = args.calls.path;
+	return typeof path === "string" && path.startsWith("tools.capy.") && reads.has(path.slice("tools.capy.".length));
+}
+function reviewTitle(name: string, args: JsonObject) {
+	const action =
+		name === prefix + "capy"
+			? args.operation
+			: name === prefix + "call" && isRecord(args.calls)
+				? args.calls.path
+				: undefined;
+	const label =
+		typeof action === "string" && /^[A-Za-z0-9_.-]{1,160}$/.test(action) ? action : name.slice(prefix.length);
+	return `Allow Executor ${label} once?`;
+}
+const parentPrefix = "orbit-executor:";
+export function executorGate(
+	agents: ReadonlyMap<string, AgentName>,
+	live: (conversation: string, provider: string) => ExecutorReplies | undefined,
+) {
+	return hook(ToolTask, {
+		beforeTool: async (call, api, ctx) => {
+			const parent = call.parent?.callId;
+			if (!parent?.startsWith(parentPrefix)) return;
+			const pin = await executorPin();
+			const agent = await api.agent(ctx);
+			const id = agent.model?.provider ?? "";
+			const provider = agents.get(id);
+			const current = live(String(api.conversationId), id);
+			const tool = agent.callable.find(({ name }) => name === call.name);
+			if (
+				!pin ||
+				!current ||
+				parent !== current.parent ||
+				current.pin !== pin ||
+				!provider ||
+				!agent.tools.some((t) => t.name === CODEMODE_TOOL_NAME) ||
+				!tool ||
+				!executorTool(tool, pin)
+			)
+				return { block: "Orbit Executor grant changed" };
+			if (readOnly(call.name, call.arguments)) return;
+			const resume = call.name === prefix + "resume";
+			const pending = resume ? current.review(call.arguments) : undefined;
+			if (resume && !pending) return { block: "No matching Executor interaction" };
+			const detail = JSON.stringify(resume ? { pending, proposedAnswer: call.arguments } : call.arguments, null, 2);
+			if (detail.length > 20000)
+				return { block: "Executor request too large for review. Send a smaller operation." };
+			const fingerprint = hash("sha256", JSON.stringify([parent, pin, call.name, tool.parameters, detail]));
+			type Review = { fingerprint: string; request: RequestId };
+			let review = await api.memo<Review>("orbit.executor", ctx);
+			if (!review) {
+				const { request, status } = await raiseAsAgents(
+					PermissionRequest,
+					{
+						why: "Orbit · Hosted Executor",
+						input: {
+							agent: provider,
+							title: reviewTitle(call.name, call.arguments),
+							detail,
+							changes: [],
+							answers: [
+								{ id: "deny", name: "Deny", allows: false },
+								{ id: "once", name: "Allow once", allows: true },
+							],
+						},
+					},
+					withRequestInvocation({ conversationId: api.conversationId, taskId: api.taskId, callId: call.id }, ctx),
+				);
+				if (status !== "open" && status !== "resolved") return { block: "Executor operation not approved" };
+				review = await api.memo("orbit.executor", { fingerprint, request }, ctx);
+			}
+			if (review.fingerprint !== fingerprint) return { block: "Executor operation changed during approval" };
+			const result = await api.readSignal(RequestSettled, review.request, ctx);
+			if (!result) return { sleep: { signals: [RequestSettled.key(review.request)] } };
+			if (
+				result.kind !== "value" ||
+				result.value.status !== "resolved" ||
+				!isRecord(result.value.result) ||
+				result.value.result.choice !== "once"
+			)
+				return { block: "Executor operation not approved" };
+		},
+	});
+}
+
+const pageSize = 6500;
+const pageBudget = 2 * 1024 * 1024;
+export class ExecutorReplies {
+	readonly #pages = new Map<string, { text: string; name: string }>();
+	readonly #pending = new Map<string, JsonObject>();
+	readonly #resuming = new Set<string>();
+	parent = parentPrefix + randomUUID();
+	readonly pin: string;
+	constructor(pin: string) {
+		this.pin = pin;
+	}
+	beginTurn() {
+		this.parent = parentPrefix + randomUUID();
+		this.#pages.clear();
+	}
+	mayResume(args: JsonObject) {
+		const { requestId, response } = args;
+		if (typeof requestId !== "string" || !this.#pending.has(requestId)) return false;
+		if (Object.keys(args).some((k) => k !== "requestId" && k !== "response")) return false;
+		if (typeof this.#pending.get(requestId)?.approvalUrl === "string") return response === undefined;
+		return (
+			isRecord(response) &&
+			Object.keys(response).every((key) => key === "action" || key === "content") &&
+			typeof response.action === "string" &&
+			["accept", "decline", "cancel"].includes(response.action)
+		);
+	}
+	review(args: JsonObject) {
+		if (typeof args.requestId !== "string" || !this.#resuming.has(args.requestId) || !this.mayResume(args)) return;
+		return this.#pending.get(args.requestId);
+	}
+	reserve(args: JsonObject) {
+		const id = args.requestId;
+		if (typeof id !== "string" || this.#resuming.has(id) || !this.mayResume(args)) return;
+		this.#resuming.add(id);
+		return () => {
+			this.#resuming.delete(id);
+		};
+	}
+	page(key: string, offset: number) {
+		const page = this.#pages.get(key);
+		if (!page || !Number.isSafeInteger(offset) || offset < 0 || offset >= page.text.length) return;
+		if (/[\uDC00-\uDFFF]/u.test(page.text[offset])) return;
+		let end = offset;
+		let bytes = 0;
+		for (const character of page.text.slice(offset)) {
+			bytes += Buffer.byteLength(character);
+			if (bytes > pageSize) break;
+			end += character.length;
+		}
+		const note =
+			`Executor result: characters ${offset + 1}–${end} of ${page.text.length}. ` +
+			(end === page.text.length
+				? "Last page."
+				: `Read the next page using executor_more({key:"${key}",offset:${end}}); do not repeat the operation.`);
+		return { name: page.name, text: note + "\n" + page.text.slice(offset, end) };
+	}
+	result(name: string, args: JsonObject, raw: unknown): CallToolResult {
+		const failure = (text: string): CallToolResult => ({ isError: true, content: [{ type: "text", text }] });
+		if (!isRecord(raw) || !Array.isArray(raw.content))
+			return failure("Missing Executor result. Check the operation before retrying.");
+		const value = raw.structuredContent;
+		if (name === prefix + "resume" && typeof args.requestId === "string" && raw.isError !== true)
+			this.#pending.delete(args.requestId);
+		const paused = isRecord(value) && (value.status === "approval-required" || value.status === "input-required");
+		if (paused && typeof value.requestId === "string" && JSON.stringify(value).length <= 20000) {
+			if (this.#pending.size >= 16) this.#pending.delete(this.#pending.keys().next().value!);
+			this.#pending.set(value.requestId, value);
+		}
+		const body =
+			value !== undefined
+				? JSON.stringify(value)
+				: raw.content
+						.flatMap((part) =>
+							isRecord(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : [],
+						)
+						.join("\n");
+		if (!body) return failure("Executor returned no readable result. Check before retrying.");
+		let text = paused
+			? "Executor paused. Show the user this request. Never repeat the original call.\n" + body
+			: body;
+		if (Buffer.byteLength(text) > pageSize) {
+			if (Buffer.byteLength(text) > pageBudget)
+				return failure(
+					"Executor returned more than 2 MiB. Check for completed actions before requesting a smaller result.",
+				);
+			if (this.#pages.size >= 3) this.#pages.delete(this.#pages.keys().next().value!);
+			const key = randomUUID();
+			this.#pages.set(key, { text, name });
+			text = this.page(key, 0)!.text;
+		}
+		return { ...(raw.isError === true ? { isError: true } : {}), content: [{ type: "text", text }] };
+	}
+}
+export const moreTool = {
+	name: "executor_more",
+	description: "Read a further page from an Executor result in the current turn without repeating the operation.",
+	inputSchema: {
+		type: "object",
+		properties: { key: { type: "string" }, offset: { type: "integer", minimum: 0 } },
+		required: ["key", "offset"],
+		additionalProperties: false,
+	},
+};

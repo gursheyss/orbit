@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { chooseProfile, preferences, profileStatus } from "../../provider/routing.ts";
+import { chooseProfile, preferences, profileStatus, executorPin } from "../../provider/routing.ts";
 
 async function isolated(t: TestContext) {
 	const home = await mkdtemp(join(tmpdir(), "orbit routing-"));
@@ -113,4 +113,22 @@ it("serializes competing workers and remembers every assignment after restart", 
 	assert.deepEqual(await worker(home, [...assigned.keys()]), [...assigned.values()]);
 	await set({ routing: "auto" });
 	assert.deepEqual(await worker(home, ["new"]), ["antigravity"]);
+});
+
+it("keeps Executor disabled until the exact hosted server ID is set and rechecks it on changes", async (t) => {
+	const { config } = await isolated(t);
+	const id = "12345678-1111-4222-8888-111111111111";
+	assert.equal(await executorPin(), undefined);
+	await writeFile(config, JSON.stringify({ executorServer: id }));
+	assert.equal(await executorPin(), id);
+	assert.deepEqual(await preferences(), { routing: "auto", enabled: ["first", "second"] });
+	for (const invalid of [
+		"{broken",
+		"{}",
+		JSON.stringify({ executorServer: "executor" }),
+		JSON.stringify({ executorServer: [id] }),
+	]) {
+		await writeFile(config, invalid);
+		assert.equal(await executorPin(), undefined);
+	}
 });
