@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { it } from "node:test";
 import { sessionRequest } from "../../acp/chat-client.ts";
 import { commandOf, machinePipe } from "../../acp/machine.ts";
-import { modeOf } from "../../provider/server.ts";
+import type { AgentName } from "../../acp/types.ts";
+import { MANUAL, modeOf, permissionView, YOLO } from "../../provider/permissions.ts";
 import { sessionScope } from "../../provider/worker.ts";
 import { ALLOW_ALL, remoteMode, NEVER_ASK } from "../../provider/contract.ts";
 
@@ -70,4 +71,31 @@ it("disables Claude bypass at startup and gives other adapters no Claude configu
 	});
 	for (const agent of ["codex", "antigravity"] as const)
 		assert.deepEqual(sessionRequest("/project", agent), { cwd: "/project", mcpServers: [] });
+});
+
+it("requires the exact local Antigravity provider, a real default and an eligible saved mode for YOLO", () => {
+	const modes = ["default", "plan", YOLO, MANUAL, ...NEVER_ASK].map((value) => ({ value, name: value }));
+	const view = (agent: AgentName, mode: string, opted?: string) =>
+		permissionView({ agent, mode, modes }, "target", opted);
+	for (const opted of [undefined, "", "other", "*"]) {
+		const normal = view("antigravity", "default", opted);
+		assert.equal(normal.yolo, false);
+		assert.deepEqual(
+			normal.modes.map((choice) => choice.value),
+			["default", "plan"],
+		);
+	}
+	for (const other of ["claude", "antigravity2", "codex"] as const) {
+		assert.equal(view(other, "default", "target").yolo, false);
+		assert.equal(
+			view(other, "default", "target").modes.some((choice) => choice.value === YOLO),
+			false,
+		);
+	}
+	for (const mode of ["plan", "unknown", "", MANUAL, YOLO, ...NEVER_ASK])
+		assert.equal(view("antigravity", mode, "target").yolo, false);
+	assert.equal(view("antigravity", "default", "target").mode, YOLO);
+	assert.equal(view("antigravity", MANUAL, "target").mode, "default");
+	assert.equal(view("antigravity", "plan", "target").mode, "plan");
+	assert.equal(permissionView({ agent: "antigravity", mode: "default", modes: [] }, "target", "target").yolo, false);
 });

@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { modelInfo, ModelRows, modelRows } from "@earendil-works/pi-roam/v1/server/providers";
 import { AgentSetup, Balance, BridgeMode, CodingAgentId } from "./contract.ts";
+import { refreshedMode } from "./permissions.ts";
 import { modelsOf } from "./effort.ts";
 import { acpPlugin } from "../plugin.ts";
 
@@ -65,7 +66,20 @@ export function serveAgentStore(host: FacetHost<PiRoamPrincipal>): void {
 				}, ctx),
 			put: (row, ctx) =>
 				self.tx(async (tx) => {
-					tx.put(agents, row);
+					const previous = (await tx.get(agents, { thing: row.thing }))?.setup;
+					if (!previous) tx.put(agents, row);
+					else {
+						const sizes = new Map(previous.models.map(({ value, size }) => [value, size]));
+						const models = row.setup.models.map((model) => {
+							const size = sizes.get(model.value);
+							return size === undefined ? model : { ...model, size };
+						});
+						const mode = refreshedMode(previous, row.setup);
+						tx.put(agents, {
+							thing: row.thing,
+							setup: { ...row.setup, models, mode, balance: previous.balance, bridge: previous.bridge },
+						});
+					}
 					return null;
 				}, ctx),
 			change: ({ thing, mode, balance, bridge, size }, ctx) =>

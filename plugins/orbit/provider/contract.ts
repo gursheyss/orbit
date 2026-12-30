@@ -95,6 +95,7 @@ export const Launch = obj({
 	device: str(),
 	agent: OrbitAgent,
 	mode: str(),
+	nativeYolo: opt(bool()),
 	balance: Balance,
 	bridge: BridgeMode,
 });

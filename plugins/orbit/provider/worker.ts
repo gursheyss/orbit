@@ -81,6 +81,7 @@ type Kept = {
 	release?: () => void;
 	readonly scope: string;
 	readonly chat: AgentChat;
+	readonly nativeYolo: boolean;
 	idle: NodeJS.Timeout | undefined;
 };
 
@@ -226,11 +227,13 @@ function provider(
 				throw new Error(
 					"The profile or working folder has changed. Start a new conversation instead of resuming a different agent.",
 				);
+			const nativeYolo = launch.agent === "antigravity" && launch.mode === "default" && launch.nativeYolo === true;
 			let kept = chats.get(key);
 
 			if (
 				kept !== undefined &&
 				(kept.scope !== scope ||
+					kept.nativeYolo !== nativeYolo ||
 					Boolean(kept.bridge) !== (launch.bridge === "on") ||
 					(!saved && kept.chat.heard > 0 && !kept.chat.working && !kept.chat.peek()))
 			) {
@@ -247,7 +250,10 @@ function provider(
 					const starter = desk.starter();
 					if (env === undefined || starter === undefined) throw new Error("This session's machine isn't there.");
 					const program = await localProgram(profile);
-					return machinePipe(program, (opts) => starter.start(env, opts, desk.context));
+					const command = nativeYolo
+						? { ...program, args: [...program.args, "--dangerously-skip-permissions"] }
+						: program;
+					return machinePipe(command, (opts) => starter.start(env, opts, desk.context));
 				};
 
 				const bridge = launch.bridge === "on" ? await createBridge() : undefined;
@@ -261,7 +267,7 @@ function provider(
 					interruptedThrough: saved?.interruptedThrough,
 				});
 				chat.heard = saved?.heard ?? 0;
-				kept = { chat, scope, bridge, idle: undefined };
+				kept = { chat, scope, bridge, nativeYolo, idle: undefined };
 				chats.set(key, kept);
 			}
 			const { chat } = kept;

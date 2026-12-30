@@ -20,7 +20,7 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { CodingAgentKind } from "../../contract.ts";
 
 it(
-	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents and image output",
+	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents, images and YOLO on/off",
 	{ timeout: 90_000 },
 	async (t) => {
 		const plugin = fileURLToPath(new URL("../../", import.meta.url));
@@ -148,6 +148,21 @@ it(
 		await check(0, 6, "Check restore.", " / restored");
 		await check(0, 7, "Verify subagent.", " / subagent");
 		await check(0, 9, "Return a picture.", " / picture");
+		const config = join(server.dataDir, "gursh.orbit.json");
+		async function permission(mode: string, set = false) {
+			await connection.root(async (ctx) => {
+				const provider = await ctx.get(CodingAgentKind.contract, { workspace, thing });
+				const claude = await ctx.get(CodingAgentKind.contract, { workspace, thing: other });
+				if (set) await withTicks(provider, "configure")!.setMode({ mode }, ctx);
+				await until(provider.mode, (v) => v === mode, within(`mode: ${mode}`, ctx));
+				assert.ok(!claude.modes.value.some((m) => m.value === "orbit-yolo"));
+			}, context);
+		}
+		await permission("default");
+		await writeFile(config, JSON.stringify({ dangerouslySkipPermissionsFor: thing }), { mode: 0o600 });
+		await permission("orbit-yolo");
+		await check(0, 10, "Check permission flag.", " / YOLO / resumed");
+		await check(1, 3, "Check permission flag.", " / YOLO / resumed");
 		if (page) {
 			const b = page.browser;
 			await page.open(`/w/${root}/${workspace}/${sessions[0]}?app=pi.coding.app`);
@@ -158,12 +173,27 @@ it(
 			await b.wait(
 				`document.querySelector('[data-transcript-image="loaded"]')?.checkVisibility({visibilityProperty:true,opacityProperty:true})`,
 			);
+			await b.wait(`document.querySelector('[data-acp-mode="orbit-yolo"]')?.textContent.includes('YOLO')`);
 			await b.click("[data-acp-mode]");
-			await b.wait(`document.querySelector('[data-acp-mode-choice="default"]')`);
+			await b.click('[data-acp-mode-choice="default"]');
+			await b.wait(`document.querySelector('[data-acp-mode="default"]')`);
 			await b.leave();
 			assert.deepEqual(b.errors, []);
 			assert.deepEqual(server.pageErrors, []);
 		}
+		await permission("default", !page);
+		await connection.root(async (ctx) => {
+			const provider = await ctx.get(CodingAgentKind.contract, { workspace, thing });
+			await withTicks(provider, "manage")!.refreshModels({}, ctx);
+		}, context);
+		await permission("default");
+		await check(0, 11, "Check permission flag.", " / normal / resumed");
+		await permission("orbit-yolo", true);
+		await check(0, 12, "Check permission flag.", " / YOLO / resumed");
+		await writeFile(config, "{broken");
+		await permission("default");
+		await check(0, 13, "Check permission flag.", " / normal / resumed");
+		await rm(config);
 		assert.deepEqual(server.errors, []);
 	},
 );

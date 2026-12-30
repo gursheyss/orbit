@@ -65,6 +65,10 @@ for await (const line of createInterface({ input: process.stdin })) {
 				text += "messaging ready";
 				if (question === "Check other provider." && params.prompt[0].text.includes("Contact the other chat."))
 					text += " / history";
+				if (question === "Check permission flag.") {
+					text += process.argv.includes("--dangerously-skip-permissions") ? " / YOLO" : " / normal";
+					if (restored) text += " / resumed";
+				}
 				if (question === "Check restore." && restored) text += " / restored";
 				if (question === "Verify subagent.") {
 					const child = await rpc("tools/call", {

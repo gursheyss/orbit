@@ -1,5 +1,6 @@
 import {
 	Caller,
+	callerKeyOf,
 	checkValue,
 	constant,
 	type Ctx,
@@ -16,34 +17,38 @@ import type { ModelsRefreshedAt } from "@earendil-works/pi-roam/v1/providers";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import { nearestDefaults } from "@earendil-works/pi-roam/v1/server/sessions";
 import { checkMachine, machineAnswer } from "@earendil-works/pi-roam/v1/server/environments";
-import { OneThing, Things, serveRequestTypes, thingServer } from "@earendil-works/pi-roam/v1/server";
-import { modelDefinition, ModelDefinitions } from "@earendil-works/pi-roam/v1/server/providers";
 import {
-	DEFAULT_MODE,
-	AgentSetup,
-	CodingAgentId,
-	CodingAgentKind,
-	LAUNCH,
-	NEVER_ASK,
-	PermissionRequest,
-	providerTypeOf,
-} from "./contract.ts";
+	configFile,
+	OwnerAccess,
+	OneThing,
+	Things,
+	serveRequestTypes,
+	thingServer,
+} from "@earendil-works/pi-roam/v1/server";
+import { modelDefinition, ModelDefinitions } from "@earendil-works/pi-roam/v1/server/providers";
+import { AgentSetup, CodingAgentId, CodingAgentKind, LAUNCH, PermissionRequest, providerTypeOf } from "./contract.ts";
 import { modelsOf } from "./effort.ts";
 import { AgentModels, AgentStore, serveAgentStore } from "./store.ts";
 import { AGENT_TITLES } from "../acp/agents.ts";
 import { AgentName } from "../acp/types.ts";
 import { acpPlugin } from "../plugin.ts";
 import { probeOrbit } from "./catalog.ts";
+import {
+	MANUAL,
+	modeOf,
+	nativeChoice,
+	optedProvider,
+	permissionView,
+	PermissionsFile,
+	servePermissions,
+	YOLO,
+} from "./permissions.ts";
 
 const AgentCatalog = acpPlugin.local("agent-catalog", {
 	version: 1,
 	params: {},
 	members: { probe: method(obj({ workspace: WorkspaceId, caller: Caller, agent: AgentName }), AgentSetup) },
 });
-
-export function modeOf({ agent, mode, modes }: Pick<AgentSetup, "agent" | "mode" | "modes">): string {
-	return !NEVER_ASK.includes(mode) && modes.some(({ value }) => value === mode) ? mode : DEFAULT_MODE[agent];
-}
 
 async function checkedMachine(workspace: WorkspaceId, caller: Caller, ctx: Ctx<PiRoamPrincipal>) {
 	const { location } = await nearestDefaults(workspace, ctx);
@@ -60,6 +65,7 @@ async function checkedMachine(workspace: WorkspaceId, caller: Caller, ctx: Ctx<P
 
 export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): void {
 	serveAgentStore(host);
+	servePermissions(host, self);
 	host.serve(AgentCatalog, (_params, object) => {
 		const device = object.get(OneThing, { kind: ThisDevice.name });
 		return {
@@ -78,6 +84,11 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 			const catalog = object.get(AgentCatalog, {});
 			const device = object.get(OneThing, { kind: ThisDevice.name });
 			const row = object.liveQuery(store.rows.one, { thing }, { first: 1 });
+			const config = object.follow(configFile(object, PermissionsFile).attach);
+			const permissions = object.derive([row, config], ([{ rows }, state]) => {
+				const setup = rows[0]?.setup;
+				return setup && permissionView(setup, thing, optedProvider(state));
+			});
 			const of = <T extends JsonValue>(read: (setup: AgentSetup | undefined) => T) =>
 				object.derive([row], ([{ rows }]) => read(rows[0]?.setup));
 			return {
@@ -87,8 +98,8 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 				setBridge: ({ bridge }, ctx) => store.change({ thing, bridge }, ctx),
 				setBalance: ({ balance }, ctx) => store.change({ thing, balance }, ctx),
 				agent: of((setup) => setup?.agent ?? "claude"),
-				modes: of((setup) => [...(setup?.modes ?? []).filter(({ value }) => !NEVER_ASK.includes(value))]),
-				mode: of((setup) => setup?.mode ?? ""),
+				modes: object.derive([permissions], ([view]) => view?.modes ?? []),
+				mode: object.derive([permissions], ([view]) => view?.mode ?? ""),
 				info: of((setup) => ({
 					providerType: providerTypeOf(setup?.agent ?? "claude"),
 					providerName: AGENT_TITLES[setup?.agent ?? "claude"],
@@ -118,6 +129,7 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 						bridge: setup.bridge,
 						agent: setup.agent,
 						mode: modeOf(setup),
+						nativeYolo: permissionView(setup, thing, optedProvider(config.value)).yolo,
 					};
 					return { auth: { apiKey: "none" }, env: { [LAUNCH]: JSON.stringify(launch) } };
 				},
@@ -125,25 +137,29 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 					const { setup } = await store.read({ thing }, ctx);
 					if (setup === undefined) return null;
 					const fresh = await said(catalog.probe({ workspace, caller, agent: setup.agent }, ctx));
-					const sizes = new Map(setup.models.map(({ value, size }) => [value, size]));
-					const models = fresh.models.map((model) => {
-						const size = sizes.get(model.value);
-						return size === undefined ? model : { ...model, size };
-					});
-					const mode = modeOf({ ...fresh, mode: setup.mode });
-					await store.put(
-						{ thing, setup: { ...fresh, models, mode, balance: setup.balance, bridge: setup.bridge } },
-						ctx,
-					);
+					await store.put({ thing, setup: fresh }, ctx);
 					return null;
 				},
 				setMode: async ({ mode }, ctx) => {
-					if (NEVER_ASK.includes(mode)) throw invalid("args", "Orbit requires a native approval mode.");
 					await checkedMachine(workspace, caller, ctx);
 					const { setup } = await store.read({ thing }, ctx);
-					if (setup === undefined || !setup.modes.some(({ value }) => value === mode))
+					if (!setup) throw invalid("args", "This coding agent is gone.");
+					if (mode === YOLO) {
+						const access = await ctx.get(OwnerAccess, { callerKey: callerKeyOf(caller) });
+						if (
+							caller.kind !== "person" ||
+							!access.owner.value ||
+							!permissionView(setup, thing, optedProvider(config.value)).available
+						)
+							throw invalid("args", "YOLO requires local owner opt-in for this Antigravity provider.");
+						return store.change({ thing, mode: "default" }, ctx);
+					}
+					if (!nativeChoice(mode) || !setup.modes.some(({ value }) => value === mode))
 						throw invalid("args", `The agent has no mode ${mode}.`);
-					return store.change({ thing, mode }, ctx);
+					return store.change(
+						{ thing, mode: setup.agent === "antigravity" && mode === "default" ? MANUAL : mode },
+						ctx,
+					);
 				},
 				learned: async ({ model, size }, ctx) => {
 					if (!Number.isSafeInteger(size) || size < 1)
