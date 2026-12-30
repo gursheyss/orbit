@@ -83,7 +83,7 @@ const server = createServer(async (req, res) => {
 	if (url.pathname === "/v1/messages/count_tokens") return void json({ input_tokens: 50 });
 	if (url.pathname !== "/v1/messages") return void json({}, 404);
 	messages++;
-	if (raw.includes("orbit_lookup")) attached = true;
+	if (b.tools?.some((tool: { name?: string }) => tool.name === "mcp__orbit__orbit_lookup")) attached = true;
 	if (raw.includes(answer)) returned = true;
 	if (raw.includes('"type":"image"')) hasImage = true;
 	const invoke = attached && !requested && b.stream && hasImage;

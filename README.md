@@ -18,7 +18,12 @@ With a local Chromium install, set `CHROMIUM_BIN` to the browser executable and 
 - `node scripts/capabilities.ts`: ask each CLI for ACP capabilities only.
 - `node scripts/doctor.ts [--counts]`: start empty sessions for the enabled profiles and Claude, list model counts, and check MCP startup. With `--counts`, print the allocation counts on this Mac, not remaining plan usage. No inference prompt is sent. Claude can defer MCP discovery until a prompt. First launch may install the pinned Claude ACP adapter.
 - `node scripts/claude-loopback.ts`: run the installed Claude Code and adapter with a temporary home and a mock Messages endpoint on loopback. Sends a synthetic PNG, asks the real harness to call a mock MCP tool and verifies the tool result reaches the gateway and the reply streams back. No account is used for inference.
-
 - `node --import @earendil-works/pi-roam/v1/testing/register scripts/stage.ts`: create both providers on a temporary Pi, check settings, close it. Optional trailing arguments are absolute paths to other trusted plugin folders to test alongside Orbit. This probes the installed CLIs without submitting a prompt.
 
 By default both Antigravity profiles must be available. For one profile use `{"antigravity":{"enabled":["first"],"routing":"auto"}}` in `~/.config/pi/orbit.json` (merge with any existing config). `routing` is the initial preference for new providers; the picker setting takes precedence thereafter. `enabled` restricts **new assignments** and catalog probes; existing pins never move. Keep both enabled if you use both. The gateway is opt-in; there is no remote endpoint or credential in the repository.
+
+## Claude answers but cannot see Pi tools
+
+The isolated loopback test uses a temporary Claude home. Passing it does not validate the settings of a signed-in Claude Code session. Check **Pi messaging & tools** on the Orbit provider, Code mode and the relevant Pi grants. Then check whether Claude Code restricts which MCP servers it accepts. If you maintain a personal `allowedMcpServers` list and intend to trust this integration, the additional entry for Orbit is `{"serverName":"orbit"}`. Keep the other entries; do not disable the allowlist. This is a name-based permission, not a check of the server's identity. For managed policies, consult your administrator.
+
+After a settings change, start a fresh Orbit chat and ask it to read the outline of `gursh.orbit` with `pi__docs__tools__read`. Review any approval request. A successful model reply alone does not prove tool access.
