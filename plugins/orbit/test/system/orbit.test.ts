@@ -21,7 +21,7 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { CodingAgentKind } from "../../contract.ts";
 
 it(
-	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents, titles, images and YOLO on/off",
+	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents, titles, images, YOLO and OpenCode variants",
 	{ timeout: 90_000 },
 	async (t) => {
 		const plugin = fileURLToPath(new URL("../../", import.meta.url));
@@ -137,8 +137,7 @@ it(
 				);
 				const entry = (view as ConversationView).entries.filter((e) => e.kind === "pi.assistant").at(-1);
 				const actual = JSON.stringify(entry?.model);
-				const profile =
-					change === "claude" || index === 2 ? "claude" : index === 1 ? "antigravity2" : "antigravity";
+				const profile = change ?? ["antigravity", "antigravity2", "claude", "opencode"][index];
 				const expected = suffix === "off" ? "Error: disabled (restored)" : `messaging ready${suffix}`;
 				assert.ok(actual?.includes(`${profile}: ${expected}`), actual?.slice(0, 900));
 			}, context);
@@ -187,6 +186,29 @@ it(
 		await permission("orbit-yolo");
 		await check(0, 10, "Check permission flag.", " / YOLO / resumed");
 		await check(1, 3, "Check permission flag.", " / YOLO / resumed");
+		const openCode = await server.host.root(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			const { thing } = await makeThing(
+				things,
+				CodingAgentKind,
+				{ workspace, by, name: "OpenCode · Orbit", input: { agent: "opencode" } },
+				ctx,
+			);
+			const { workspace: chat } = await makeWorkspace(
+				things,
+				SessionWorkspace,
+				{
+					workspace,
+					by,
+					name: "OpenCode",
+					input: { model: { provider: thing, model: ids.model("two/demo"), thinking: "high" } },
+				},
+				ctx,
+			);
+			sessions.push(sessionOf(chat));
+			return thing;
+		}, context);
+		await check(3, 1, "Check native options.", " / two/demo / high / build");
 		if (page) {
 			const b = page.browser;
 			await page.open(`/w/${root}/${workspace}/${sessions[0]}?app=pi.coding.app`);
@@ -201,10 +223,26 @@ it(
 			await b.click("[data-acp-mode]");
 			await b.click('[data-acp-mode-choice="default"]');
 			await b.wait(`document.querySelector('[data-acp-mode="default"]')`);
+			await page.open(`/w/${root}/${workspace}/${sessions[3]}?app=pi.coding.app`);
+			await b.wait(`document.querySelector('[data-acp-mode="build"]')?.textContent.includes('build')`);
+			await b.click("[data-acp-mode]");
+			await b.click('[data-acp-mode-choice="plan"]');
+			await b.wait(`document.querySelector('[data-acp-mode="plan"]')`);
 			await b.leave();
 			assert.deepEqual(b.errors, []);
 			assert.deepEqual(server.pageErrors, []);
 		}
+		await connection.root(async (ctx) => {
+			const provider = await ctx.get(CodingAgentKind.contract, { workspace, thing: openCode });
+			assert.deepEqual(
+				provider.modes.value.map((m) => m.value),
+				["build", "plan"],
+			);
+			if (!page) await withTicks(provider, "configure")!.setMode({ mode: "plan" }, ctx);
+			await withTicks(provider, "manage")!.refreshModels({}, ctx);
+			assert.equal(provider.mode.value, "plan");
+		}, context);
+		await check(3, 2, "Check native options.", " / two/demo / high / plan");
 		await permission("default", !page);
 		await connection.root(async (ctx) => {
 			const provider = await ctx.get(CodingAgentKind.contract, { workspace, thing });

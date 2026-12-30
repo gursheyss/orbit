@@ -31,6 +31,7 @@ export const AGENTS: Readonly<Record<AgentName, { readonly adapter?: Adapter }>>
 	},
 	antigravity: {},
 	antigravity2: {},
+	opencode: {},
 };
 
 const KEPT = ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"] as const;
@@ -133,7 +134,8 @@ export function localEnvironment(dirs: string): Record<string, string> {
 export async function programOf(agent: AgentName, dataDir: string): Promise<Program> {
 	const { adapter } = AGENTS[agent];
 	const command = COMMANDS[agent];
-	const dirs = await searchPath();
+	const search = await searchPath();
+	const dirs = agent === "opencode" ? `${path.join(homedir(), ".opencode/bin")}:${search}` : search;
 	const file = await find(command, dirs);
 	if (file === undefined)
 		throw new Error(

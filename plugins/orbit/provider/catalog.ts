@@ -10,37 +10,61 @@ import type { AgentName } from "../acp/types.ts";
 import { DEFAULT_MODE, type AgentSetup } from "./contract.ts";
 import { preferences } from "./routing.ts";
 
+async function openCodeModels(chat: AgentChat, mode: string): Promise<AgentSetup["models"]> {
+	const current = optionOf(chat.options, "model");
+	if (!current) return [];
+	const models: AgentSetup["models"] = [];
+	const limit = setTimeout(() => chat.close(), 30_000);
+	try {
+		for (const { name, value } of current.choices) {
+			await chat.choose({ model: value, mode, effort: undefined });
+			const efforts = optionOf(chat.options, "effort")?.choices.map((choice) => choice.value) ?? [];
+			models.push({ name, value, efforts });
+		}
+		if (current.choices.some(({ value }) => value === current.value))
+			await chat.choose({ model: current.value, mode, effort: undefined });
+		return models;
+	} finally {
+		clearTimeout(limit);
+	}
+}
+
+function profileLabel(agent: AgentName, gateway: boolean) {
+	if (agent === "opencode") return "OpenCode CLI";
+	if (agent === "claude") return gateway ? "Claude gateway" : "Claude Code CLI";
+	return agent === "antigravity" ? "Profile 1" : "Profile 2";
+}
+
 export async function probeOne(agent: AgentName): Promise<AgentSetup> {
 	const program = await localProgram(agent);
 	const folder = await mkdtemp(path.join(tmpdir(), "orbit-check-"));
 	const chat = new AgentChat({
+		agent,
 		folder,
 		open: async () => pipeTo(program.file, program.args, { cwd: folder, env: program.env }),
 	});
 	try {
 		await chat.start();
 		const choices = (wanted: "model" | "effort" | "mode") => optionOf(chat.options, wanted)?.choices ?? [];
-		const models = choices("model").map(({ value, name }) => ({ value, name }));
+		const efforts = agent === "opencode" ? [] : [...choices("effort")];
 		const modes = choices("mode");
-		const mode = DEFAULT_MODE[agent];
+		const mode =
+			agent === "opencode" && optionOf(chat.options, "mode")?.value === "plan" ? "plan" : DEFAULT_MODE[agent];
 		if (!modes.some(({ value }) => value === mode))
 			throw new Error(`${AGENT_TITLES[agent]} does not offer permission mode '${mode}'.`);
+		const models =
+			agent === "opencode"
+				? await openCodeModels(chat, mode)
+				: choices("model").map(({ value, name }) => ({ value, name }));
 		if (!models.length) throw new Error(`${AGENT_TITLES[agent]} returned no models. Check its CLI sign-in.`);
-		const profile =
-			agent === "claude"
-				? program.env.ANTHROPIC_BASE_URL
-					? "Claude gateway"
-					: "Claude Code CLI"
-				: agent === "antigravity"
-					? "Profile 1"
-					: "Profile 2";
+		const profile = profileLabel(agent, Boolean(program.env.ANTHROPIC_BASE_URL));
 		return {
 			agent,
 			bridge: "on",
 			balance: "auto",
 			profiles: [`${profile}: ${models.length} models`],
 			models,
-			efforts: [...choices("effort")],
+			efforts,
 			modes: [...modes],
 			mode,
 			askedAt: epochNow(),
@@ -69,8 +93,8 @@ export function commonCatalog(profiles: AgentSetup[]): AgentSetup {
 }
 
 export async function probeOrbit(agent: AgentName) {
-	if (agent === "claude") return probeOne(agent);
-	if (agent !== "antigravity") throw new Error("Add Antigravity or Claude Code in Orbit.");
+	if (agent === "claude" || agent === "opencode") return probeOne(agent);
+	if (agent !== "antigravity") throw new Error("Add Antigravity, Claude Code or OpenCode in Orbit.");
 	const { enabled, routing } = await preferences();
 	const catalogs = [];
 	for (const profile of enabled) catalogs.push(await probeOne(profile === "first" ? "antigravity" : "antigravity2"));

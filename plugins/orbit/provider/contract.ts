@@ -15,7 +15,8 @@ import {
 	viewer,
 } from "@earendil-works/pi-roam/v1";
 import { ModelProvider, type ProviderTypeId } from "@earendil-works/pi-roam/v1/providers";
-import { AgentName, FileChange, ToolKind } from "../acp/types.ts";
+import { AGENT_NAMES } from "../acp/agents.ts";
+import { AgentName, AgentNameV1, FileChange, ToolKind } from "../acp/types.ts";
 import { messages } from "../i18n/messages.ts";
 import { acpPlugin } from "../plugin.ts";
 
@@ -30,6 +31,7 @@ export const DEFAULT_MODE: Readonly<Record<AgentName, string>> = {
 	codex: "read-only",
 	antigravity: "default",
 	antigravity2: "default",
+	opencode: "build",
 };
 export function remoteMode(agent: AgentName, mode: string) {
 	return NEVER_ASK.includes(mode) || !mode ? DEFAULT_MODE[agent] : mode;
@@ -37,28 +39,35 @@ export function remoteMode(agent: AgentName, mode: string) {
 
 export const Balance = oneOf("auto", "first", "second");
 export const BridgeMode = oneOf("on", "off");
-export const OrbitAgent = oneOf("antigravity", "claude");
-export const AgentSetup = obj({
-	agent: AgentName,
+const OrbitAgentV1 = oneOf("antigravity", "claude");
+export const OrbitAgent = oneOf(...AGENT_NAMES);
+const modelFields = { value: str(), name: str(), size: opt(num()) };
+const setupFields = {
 	balance: Balance,
 	bridge: BridgeMode,
 	profiles: arr(str()),
-	models: arr(obj({ value: str(), name: str(), size: opt(num()) })),
+	models: arr(obj(modelFields)),
 
 	efforts: arr(Choice),
 
 	modes: arr(Choice),
 	mode: str(),
 	askedAt: EpochMs,
+};
+export const AgentSetupV1 = obj({ agent: AgentNameV1, ...setupFields });
+export const AgentSetup = obj({
+	agent: AgentName,
+	...setupFields,
+	models: arr(obj({ ...modelFields, efforts: opt(arr(str())) })),
 });
 export type AgentSetup = Static<typeof AgentSetup>;
 
-export const CodingAgentKind = acpPlugin.thing("agent", {
+const CodingAgentKindV1 = acpPlugin.thing("agent", {
 	implements: ModelProvider,
 	version: 1,
 	make: { atLeast: editor, for: "people" },
 	state: {
-		agent: AgentName,
+		agent: AgentNameV1,
 		balance: Balance,
 		bridge: BridgeMode,
 		profiles: arr(str()),
@@ -80,6 +89,9 @@ export const CodingAgentKind = acpPlugin.thing("agent", {
 		},
 		report: { label: messages.message("tickReport"), gives: ["learned"], for: "agents", atLeast: viewer },
 	},
+	input: obj({ agent: OrbitAgentV1 }),
+});
+export const CodingAgentKind = CodingAgentKindV1.evolve((e) => e.state("agent", AgentName), {
 	input: obj({ agent: OrbitAgent }),
 });
 export type CodingAgentId = IdOf<typeof CodingAgentKind>;
@@ -106,16 +118,22 @@ export const StepArgs = obj({ step: str(), title: str(), kind: ToolKind });
 export type StepArgs = Static<typeof StepArgs>;
 export const StepDetails = obj({ changes: arr(FileChange) });
 
+const PermissionInput = obj({
+	agent: AgentName,
+	title: str({ max: 2_000 }),
+	detail: str({ max: 20_000 }),
+	changes: arr(FileChange),
+	answers: arr(obj({ id: str(), name: str(), allows: bool() })),
+});
+const PermissionAnswer = obj({ choice: str({ max: 200 }) });
 export const PermissionRequest = acpPlugin.request("permission", {
-	version: 1,
-	input: obj({
-		agent: AgentName,
-		title: str({ max: 2_000 }),
-		detail: str({ max: 20_000 }),
-		changes: arr(FileChange),
-		answers: arr(obj({ id: str(), name: str(), allows: bool() })),
-	}),
-	answer: obj({ choice: str({ max: 200 }) }),
+	version: 2,
+	input: PermissionInput,
+	answer: PermissionAnswer,
+	migrate: {
+		input: (old) => old as Static<typeof PermissionInput>,
+		answer: (old) => old as Static<typeof PermissionAnswer>,
+	},
 	answeredBy: { atLeast: participant },
 	raisedBy: "agents",
 	workerRaise: true,

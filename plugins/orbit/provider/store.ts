@@ -1,5 +1,6 @@
 import {
 	eq,
+	evolveTable,
 	type FacetHost,
 	json,
 	method,
@@ -13,7 +14,7 @@ import {
 	str,
 } from "@earendil-works/pi-roam/v1";
 import { modelInfo, ModelRows, modelRows } from "@earendil-works/pi-roam/v1/server/providers";
-import { AgentSetup, Balance, BridgeMode, CodingAgentId } from "./contract.ts";
+import { AgentSetup, AgentSetupV1, Balance, BridgeMode, CodingAgentId } from "./contract.ts";
 import { refreshedMode } from "./permissions.ts";
 import { modelsOf } from "./effort.ts";
 import { acpPlugin } from "../plugin.ts";
@@ -22,7 +23,7 @@ const Of = { thing: CodingAgentId };
 const Row = obj({ ...Of, setup: AgentSetup });
 
 export const AgentStore = acpPlugin.local("agent-store", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: {
 		rows: queries(Row, { one: obj(Of) }),
@@ -42,11 +43,15 @@ export const AgentStore = acpPlugin.local("agent-store", {
 	},
 });
 
-const Agents = acpPlugin.table("agents", {
+const AgentsV1 = acpPlugin.table("agents", {
 	version: 1,
-	columns: { thing: CodingAgentId, setup: json(AgentSetup, { version: 1 }) },
+	columns: { thing: CodingAgentId, setup: json(AgentSetupV1, { version: 1 }) },
 	key: ["thing"],
 });
+
+const Agents = evolveTable(AgentsV1, (t) =>
+	t.json("setup", json(AgentSetup, { version: 2, migrate: (old) => old as AgentSetup })),
+);
 
 export const AgentModels = acpPlugin.local("agent-models", { version: 1, params: Of, members: { rows: ModelRows } });
 

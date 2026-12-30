@@ -5,12 +5,16 @@ import { fileURLToPath } from "node:url";
 import { CodingAgentKind } from "../plugins/orbit/contract.ts";
 
 const folder = fileURLToPath(new URL("../plugins/orbit/", import.meta.url));
-const server = await testServer({ plugins: [folder, ...process.argv.slice(2)] }, context);
+const server = await testServer(
+	{ plugins: [folder, ...process.argv.slice(2).filter((arg) => arg !== "--opencode")] },
+	context,
+);
 try {
 	const person = await owner(server, context);
 	const by = { kind: "person", person: person.person } as const;
 	const client = await server.client(person, context);
-	for (const agent of ["antigravity", "claude"] as const) {
+	const agents = ["antigravity" as const, "claude" as const];
+	for (const agent of process.argv.includes("--opencode") ? [...agents, "opencode" as const] : agents) {
 		const params = await server.host.root(async (ctx) => {
 			const things = await ctx.get(Things, {});
 			const workspace = await things.pi({}, ctx);

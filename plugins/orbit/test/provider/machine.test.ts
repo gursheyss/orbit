@@ -53,6 +53,7 @@ it("rejects stored blanket grants, preserves chosen modes and resets missing cho
 		["claude", "default"],
 		["antigravity", "default"],
 		["codex", "read-only"],
+		["opencode", "build"],
 	] as const) {
 		const modes = [...NEVER_ASK, fallback, "plan"].map((value) => ({ value, name: value }));
 		for (const mode of [...NEVER_ASK, "gone"]) assert.equal(modeOf({ agent, mode, modes }), fallback);
@@ -69,7 +70,7 @@ it("disables Claude bypass at startup and gives other adapters no Claude configu
 		_meta: { claudeCode: { options: { allowDangerouslySkipPermissions: false } } },
 		configOptions: [{ configId: "mode", value: "default" }],
 	});
-	for (const agent of ["codex", "antigravity"] as const)
+	for (const agent of ["codex", "antigravity", "opencode"] as const)
 		assert.deepEqual(sessionRequest("/project", agent), { cwd: "/project", mcpServers: [] });
 });
 
@@ -85,7 +86,7 @@ it("requires the exact local Antigravity provider, a real default and an eligibl
 			["default", "plan"],
 		);
 	}
-	for (const other of ["claude", "antigravity2", "codex"] as const) {
+	for (const other of ["claude", "antigravity2", "codex", "opencode"] as const) {
 		assert.equal(view(other, "default", "target").yolo, false);
 		assert.equal(
 			view(other, "default", "target").modes.some((choice) => choice.value === YOLO),

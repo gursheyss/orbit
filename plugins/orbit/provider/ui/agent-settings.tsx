@@ -20,7 +20,7 @@ import { CodingApp } from "@earendil-works/pi-roam/v1/coding";
 import { ModelsRefreshedRow, ModelsRow } from "@earendil-works/pi-roam/v1/web/providers";
 import { useMemo, useState } from "react";
 import { type CodingAgentId, CodingAgentKind } from "../contract.ts";
-import { AGENT_NAMES, AGENT_TITLES, COMMANDS } from "../../acp/agents.ts";
+import { AGENT_LABELS, AGENT_NAMES, AGENT_TITLES, COMMANDS } from "../../acp/agents.ts";
 import type { AgentName } from "../../acp/types.ts";
 import { messages } from "../../i18n/messages.ts";
 import { useModeName } from "./mode-picker.tsx";
@@ -67,6 +67,12 @@ export function AgentMake({ workspace, onState, blocked, prefill }: MakeProps<In
 				For your personal, trusted workspace only. The agent can message other Pi sessions and start subagents
 				within your permissions. You can disable this bridge in the provider settings.
 			</RowNote>
+			{agent === "opencode" && (
+				<RowNote>
+					Uses your OpenCode models, sign-ins and native permissions. Build can edit files and run commands. Select
+					Plan for planning.
+				</RowNote>
+			)}
 			{agent === "antigravity" && (
 				<RowNote>
 					Both local profiles are checked. New conversations alternate; existing conversations keep their account.
@@ -86,7 +92,7 @@ export function AgentMake({ workspace, onState, blocked, prefill }: MakeProps<In
 						>
 							{AGENT_NAMES.map((one) => (
 								<SegmentedControl.Item key={one} value={one}>
-									{one === "antigravity" ? "Antigravity" : "Claude Code"}
+									{AGENT_LABELS[one]}
 									{added.includes(one) ? " ✓" : ""}
 								</SegmentedControl.Item>
 							))}

@@ -23,10 +23,16 @@ async function rpc(method: string, params: object = {}) {
 		throw new Error(`MCP ${method} failed: ${data.error?.code ?? data.result?.content?.[0]?.text}`);
 	return data.result;
 }
-const configOptions = [
-	["model", "demo"],
-	["mode", "default"],
-].map(([id, v]) => ({ id, name: id, type: "select", currentValue: v, options: [{ name: v, value: v }] }));
+function select(id: string, currentValue: string, values: string[]) {
+	return { id, name: id, type: "select", currentValue, options: values.map((value) => ({ name: value, value })) };
+}
+const openCode = profile === "opencode";
+const model = select("model", openCode ? "one/demo" : "demo", openCode ? ["one/demo", "two/demo"] : ["demo"]);
+const mode = select("mode", openCode ? "build" : "default", openCode ? ["build", "plan"] : ["default"]);
+const effort = select("effort", "default", ["low", "high", "default"]);
+function options() {
+	return model.currentValue === "two/demo" ? [model, effort, mode] : [model, mode];
+}
 for await (const line of createInterface({ input: process.stdin })) {
 	const { id, method, params } = JSON.parse(line);
 	const reply = (result: object) => send({ id, result });
@@ -43,9 +49,13 @@ for await (const line of createInterface({ input: process.stdin })) {
 		restored = method === "session/resume";
 		connection = params.mcpServers[0];
 		if (connection) await rpc("initialize", { protocolVersion: "2025-06-18" });
-		reply({ sessionId: params.sessionId ?? profile, configOptions });
+		reply({ sessionId: params.sessionId ?? profile, configOptions: options() });
 	}
-	if (method === "session/set_config_option") reply({ configOptions });
+	if (method === "session/set_config_option") {
+		const option = options().find((o) => o.id === params.configId);
+		if (option?.options.some((o) => o.value === params.value)) option.currentValue = params.value;
+		reply({ configOptions: options() });
+	}
 	if (method === "session/prompt") {
 		let text = `${profile}: `;
 		try {
@@ -72,6 +82,10 @@ for await (const line of createInterface({ input: process.stdin })) {
 				const listed = JSON.parse(answer.content![0].text);
 				if (!Array.isArray(listed.sessions)) throw new Error("bad session list");
 				text += "messaging ready";
+				if (openCode && question === "Check native options.") {
+					text += ` / ${model.currentValue} / ${effort.currentValue} / ${mode.currentValue}`;
+					if (process.argv.includes("--dangerously-skip-permissions")) throw new Error("Unexpected bypass");
+				}
 				if (question === "Check other provider." && params.prompt[0].text.includes("Contact the other chat."))
 					text += " / history";
 				if (question === "Check permission flag.") {

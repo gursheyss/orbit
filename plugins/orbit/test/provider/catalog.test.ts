@@ -2,7 +2,7 @@ import { it } from "node:test";
 import assert from "node:assert/strict";
 import { commonCatalog } from "../../provider/catalog.ts";
 import { epochNow } from "@earendil-works/pi-roam/v1";
-import type { AgentSetup } from "../../provider/contract.ts";
+import { PermissionRequest, type AgentSetup } from "../../provider/contract.ts";
 function sample(...keys: string[]): AgentSetup {
 	const choices = keys.map((value) => ({ value, name: value }));
 	return {
@@ -24,4 +24,19 @@ it("offers only options shared across both signed-in profiles", () => {
 	assert.deepEqual(both.modes, both.models);
 	assert.throws(() => commonCatalog([sample("x"), sample("y")]), /No shared/);
 	assert.throws(() => commonCatalog([]), /No Antigravity/);
+});
+
+it("reads the previous Orbit permission requests and their answers unchanged", () => {
+	const input = {
+		agent: "claude",
+		title: "Read a file",
+		detail: "test.txt",
+		changes: [],
+		answers: [{ id: "once", name: "Once", allows: true }],
+	};
+	assert.deepEqual(PermissionRequest.inputAt(input, 1), input);
+	assert.deepEqual(PermissionRequest.answerAt({ choice: "once" }, 1), { choice: "once" });
+	assert.equal(PermissionRequest.version, 2);
+	const next = { ...input, agent: "opencode" };
+	assert.deepEqual(PermissionRequest.inputAt(next), next);
 });

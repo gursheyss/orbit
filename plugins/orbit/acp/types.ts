@@ -1,6 +1,7 @@
 import { arr, num, obj, oneOf, opt, type Static, str } from "@earendil-works/pi-roam/v1";
 
-export const AgentName = oneOf("claude", "codex", "antigravity", "antigravity2");
+export const AgentNameV1 = oneOf("claude", "codex", "antigravity", "antigravity2");
+export const AgentName = oneOf("claude", "codex", "antigravity", "antigravity2", "opencode");
 export type AgentName = Static<typeof AgentName>;
 
 export const FileChange = obj({ path: str(), before: str(), after: str() });

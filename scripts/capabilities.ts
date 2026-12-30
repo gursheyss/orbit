@@ -4,7 +4,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 const wd = await mkdtemp(tmpdir() + "/orbitprobe-");
-for (const a of ["antigravity", "antigravity2", "claude"] as const) {
+const agents = ["antigravity", "antigravity2", "claude"] as const;
+for (const a of process.argv.includes("--opencode") ? [...agents, "opencode" as const] : agents) {
 	const p = await programOf(a, homedir() + "/Library/Caches/pi-orbit");
 	const child = spawn(p.file, p.args, { cwd: wd, env: p.env, stdio: ["pipe", "pipe", "ignore"] });
 	const timer = setTimeout(() => child.kill(), 12000);

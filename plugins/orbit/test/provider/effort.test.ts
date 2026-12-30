@@ -38,3 +38,25 @@ it("reports off alone for a missing, unrecognized or off-only selector", () => {
 		assert.deepEqual(modelInfo(model).thinkingLevels, ["off"]);
 	}
 });
+
+it("uses the selected OpenCode model's own variants, including an empty list", () => {
+	const models = modelsOf({
+		agent: "opencode",
+		efforts: [{ value: "max", name: "Max" }],
+		models: [
+			{ value: "one/demo", name: "One / Demo", efforts: ["default", "minimal", "high"] },
+			{ value: "two/demo", name: "Two / Demo", efforts: [] },
+			{ value: "two/large", name: "Two / Large", efforts: ["default", "none", "low", "xhigh"] },
+		],
+	});
+	assert.deepEqual(
+		models.map((m) => m.id),
+		["one/demo", "two/demo", "two/large"],
+	);
+	assert.deepEqual(
+		models.map((m) => modelInfo(m).thinkingLevels),
+		[["minimal", "high"], ["off"], ["off", "low", "xhigh"]],
+	);
+	assert.equal(models[2]?.thinkingLevelMap?.off, "none");
+	assert.ok(models.every((m) => m.provider === "orbit-opencode"));
+});

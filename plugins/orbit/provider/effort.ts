@@ -9,8 +9,7 @@ function canonical(value: string): string {
 	return id;
 }
 
-export function modelsOf({ agent, models, efforts }: Pick<AgentSetup, "agent" | "models" | "efforts">): Model<Api>[] {
-	const values = efforts.map(({ value }) => value);
+function settings(values: readonly string[]) {
 	const pairs = THINKING_LEVELS.map(
 		(level) =>
 			[
@@ -20,11 +19,15 @@ export function modelsOf({ agent, models, efforts }: Pick<AgentSetup, "agent" | 
 	);
 	const reasoning = pairs.some(([level, value]) => level !== "off" && value !== null);
 	const thinkingLevelMap = Object.fromEntries(pairs);
-	return models.map(({ value, name, size }) => ({
+	return { reasoning, thinkingLevelMap };
+}
+
+export function modelsOf({ agent, models, efforts }: Pick<AgentSetup, "agent" | "models" | "efforts">): Model<Api>[] {
+	const shared = settings(efforts.map(({ value }) => value));
+	return models.map(({ value, name, size, efforts }) => ({
 		id: value,
 		name,
-		reasoning,
-		thinkingLevelMap,
+		...(efforts === undefined ? shared : settings(efforts)),
 		api: ACP_API,
 		provider: providerTypeOf(agent),
 		baseUrl: "http://localhost",

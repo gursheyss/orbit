@@ -45,7 +45,7 @@ import {
 } from "./permissions.ts";
 
 const AgentCatalog = acpPlugin.local("agent-catalog", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: { probe: method(obj({ workspace: WorkspaceId, caller: Caller, agent: AgentName }), AgentSetup) },
 });

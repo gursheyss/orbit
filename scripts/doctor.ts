@@ -15,6 +15,7 @@ const { enabled } = await preferences();
 const choices = [
 	...enabled.map((p) => (p === "first" ? ("antigravity" as const) : ("antigravity2" as const))),
 	"claude" as const,
+	...(process.argv.includes("--opencode") ? ["opencode" as const] : []),
 ];
 for (const agent of choices) {
 	const cwd = await mkdtemp(join(tmpdir(), "orbit-check-"));
