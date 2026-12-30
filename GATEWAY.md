@@ -36,7 +36,7 @@ node scripts/gateway.ts claude \
   --token-env SOL_CLAUDE_GATEWAY_KEY
 ```
 
-Claude appends `/v1/messages`. The gateway must accept Bearer authorization and the models, streaming events and tools Claude Code uses. To opt in, make the dedicated variable available to the **local process running Orbit** at launch (not just an interactive shell), then merge the preview into the owner's `~/.config/pi/orbit.json` as strict JSON:
+Claude appends `/v1/messages`. The gateway must accept Bearer authorization and the models, streaming events and tools Claude Code uses. To opt in, make the dedicated variable available to the **local process running Orbit** at launch (not just an interactive shell), then merge the preview into the Pi server’s watched `gursh.orbit.json` (default `~/.config/pi/server/default/gursh.orbit.json`, mode `0600`) as strict JSON:
 
 ```json
 {
@@ -49,7 +49,7 @@ Claude appends `/v1/messages`. The gateway must accept Bearer authorization and 
 
 This is an owner-local setting, not a project file. Protect it against untrusted changes: the route determines where the key and prompts go. The reader returns `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` only for the isolated local Claude launch. Treat that child and its subprocesses as trusted with the key. Never log the returned environment, put it on a command line or forward it to another machine.
 
-A missing file or absent `claude` property leaves the ordinary CLI unchanged. An unreadable file, malformed entry or unavailable key fails the configured launch instead of silently using a different login. Remove the `claude` property and start a fresh Claude process to opt out. Existing children retain their launch environment.
+A missing file or absent `claude` property leaves the ordinary CLI unchanged. An unreadable file, malformed entry or unavailable key fails the configured launch instead of silently using a different login. Remove the `claude` property to opt out. Orbit reopens the CLI on the next turn when the configured route changes. An already running process retains its launch environment.
 
 ## Local verification
 

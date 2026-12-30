@@ -137,9 +137,12 @@ try {
 	const baseUrl = `http://127.0.0.1:${addr.port}`;
 	process.env.HOME = tmp;
 	process.env.ORBIT_FIXTURE_KEY = key;
-	const dir = join(tmp, ".config", "pi");
+	const dir = join(tmp, ".config", "pi", "server", "default");
 	await mkdir(dir, { recursive: true });
-	await writeFile(join(dir, "orbit.json"), JSON.stringify({ claude: { baseUrl, tokenEnv: "ORBIT_FIXTURE_KEY" } }));
+	await writeFile(
+		join(dir, "gursh.orbit.json"),
+		JSON.stringify({ claude: { baseUrl, tokenEnv: "ORBIT_FIXTURE_KEY" } }),
+	);
 	const gateway = await claudeGatewayEnv();
 	if (gateway.ANTHROPIC_BASE_URL !== baseUrl || !gateway.ANTHROPIC_AUTH_TOKEN) throw new Error();
 	const env = {

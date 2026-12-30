@@ -14,6 +14,7 @@ import type { AgentChat, Choice, Step, TurnEvent } from "../acp/chat-client.ts";
 
 export type Turn = {
 	readonly chat: AgentChat;
+	readonly dispatch?: (id: string, through: number) => Promise<void>;
 
 	readonly name: string;
 	readonly choice: Choice;
@@ -147,7 +148,7 @@ async function answer(turn: Turn, message: AssistantMessage, stream: AssistantMe
 				try {
 					await Promise.race([chat.choose(turn.choice), stopped]);
 					signal?.throwIfAborted();
-					chat.prompt(blocks, through);
+					await dispatch(turn, blocks, through);
 				} catch (error) {
 					signal?.throwIfAborted();
 					part.close();
@@ -213,7 +214,13 @@ async function hand(turn: Turn): Promise<void> {
 	if (goesOn) {
 		const blocks = fresh.filter(({ role }) => role === "user").flatMap(blocksOf);
 		if (blocks.length) chat.waiting = { blocks, through };
-	} else chat.prompt(saidOf(fresh, messages, own), through);
+	} else await dispatch(turn, saidOf(fresh, messages, own), through);
+}
+async function dispatch(turn: Turn, blocks: ContentBlock[], through: number) {
+	turn.signal?.throwIfAborted();
+	await turn.dispatch?.(idOf(turn), through);
+	turn.signal?.throwIfAborted();
+	turn.chat.prompt(blocks, through);
 }
 
 function isAnswered(messages: readonly Message[]): boolean {

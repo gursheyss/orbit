@@ -1,106 +1,99 @@
-import { hash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { statSync } from "node:fs";
+import { type FacetHost, invalid, method, num, obj, arr, str, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
+import { acpPlugin } from "../plugin.ts";
+import { Balance, Profile } from "./contract.ts";
 
-const agents = { first: "antigravity", second: "antigravity2" } as const;
-export type Profile = keyof typeof agents;
-export type Routing = "auto" | Profile;
-type Preferences = { routing: Routing; enabled: Profile[] };
-
-function isProfile(value: unknown): value is Profile {
-	return value === "first" || value === "second";
+type Choice = "first" | "second";
+type Slot = { scope: string; profile: Choice };
+type Cursor = { id: string; next: Choice; first: number; second: number };
+const Assignments = acpPlugin.table("assignments", {
+	version: 1,
+	columns: { scope: str(), profile: str<Choice>() },
+	key: ["scope"],
+});
+const CursorTable = acpPlugin.table("rotation", {
+	version: 1,
+	columns: { id: str(), next: str<Choice>(), first: num(), second: num() },
+	key: ["id"],
+});
+const key = { id: "global" };
+export const Routes = acpPlugin.local("routes", {
+	version: 1,
+	params: {},
+	members: {
+		assign: method(obj({ scope: str(), balance: Balance, enabled: arr(Profile) }), Profile),
+		counts: method(obj({}), obj({ first: num(), second: num() })),
+	},
+});
+function advance(cursor: Cursor, profile: Choice, rotate: boolean) {
+	cursor[profile]++;
+	if (rotate) cursor.next = profile === "first" ? "second" : "first";
 }
-
-/** Only Orbit's routing preferences; never inspect the CLI profiles. */
-export async function preferences(): Promise<Preferences> {
-	const both: Profile[] = ["first", "second"];
-	let raw: string;
-	try {
-		raw = await readFile(join(homedir(), ".config/pi/orbit.json"), "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { routing: "auto", enabled: both };
-		throw error;
+export function legacyRoutes(file = join(homedir(), ".local/state/pi/orbit/routing.sqlite")) {
+	const cursor: Cursor = { ...key, next: "first", first: 0, second: 0 };
+	const slots: Slot[] = [];
+	if (!statSync(file, { throwIfNoEntry: false })) return { cursor, slots };
+	using db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+	const seen = new Set<string>();
+	for (const { scope, profile, rotated } of db
+		.prepare("SELECT scope,profile,rotated FROM assignments ORDER BY id")
+		.iterate()) {
+		if (
+			typeof scope !== "string" ||
+			!/^[0-9a-f]{64}$/.test(scope) ||
+			seen.has(scope) ||
+			(profile !== "first" && profile !== "second") ||
+			(rotated !== 0 && rotated !== 1)
+		)
+			throw Error("Invalid Orbit assignment. Restore the previous routing database before assigning a profile.");
+		seen.add(scope);
+		slots.push({ scope, profile });
+		advance(cursor, profile, rotated === 1);
 	}
-	let settings: { routing?: unknown; enabled?: unknown };
-	try {
-		settings = JSON.parse(raw)?.antigravity ?? {};
-	} catch {
-		// Parse errors can include unrelated configuration values.
-		throw new Error("Invalid JSON in ~/.config/pi/orbit.json.");
-	}
-	const { routing, enabled = both } = settings;
-	return {
-		routing: isProfile(routing) ? routing : "auto",
-		enabled: Array.isArray(enabled) ? both.filter((profile) => enabled.includes(profile)) : [],
-	};
+	return { cursor, slots };
 }
-
-const schema = `CREATE TABLE IF NOT EXISTS assignments (
-	id INTEGER PRIMARY KEY,
-	scope TEXT NOT NULL UNIQUE,
-	profile TEXT NOT NULL CHECK (profile IN ('first', 'second')),
-	rotated INTEGER NOT NULL CHECK (rotated IN (0, 1))
-) STRICT`;
-
-async function openStore(): Promise<DatabaseSync> {
-	const directory = join(homedir(), ".local/state/pi/orbit");
-	await mkdir(directory, { recursive: true, mode: 0o700 });
-	return new DatabaseSync(join(directory, "routing.sqlite"), { timeout: 5000 });
-}
-
-/** Assign once, even when separate workers first encounter the same scope concurrently. */
-export async function chooseProfile(key: string, override?: Routing): Promise<(typeof agents)[Profile]> {
-	if (!key) throw new Error("An Orbit routing scope is required.");
-	const scope = hash("sha256", key);
-	using db = await openStore();
-	db.exec(schema);
-	const lookup = db.prepare("SELECT profile FROM assignments WHERE scope = ?");
-	const assigned = () => {
-		const row = lookup.get(scope);
-		if (!row) return undefined;
-		if (!isProfile(row.profile)) throw new Error("Invalid Orbit profile assignment.");
-		return agents[row.profile];
-	};
-	const existing = assigned();
-	if (existing) return existing;
-
-	const { routing, enabled } = await preferences();
-	// No awaits while holding the write lock. Closing on any error rolls back the transaction.
-	db.exec("BEGIN IMMEDIATE");
-	const concurrent = assigned();
-	if (concurrent) return concurrent;
-	const mode = override ?? routing;
-	const rotate = mode === "auto" && enabled.length === 2;
-	let profile = mode === "auto" ? enabled[0] : mode;
-	if (rotate) {
-		// The last round-robin assignment is the cursor. Pins and single-profile periods don't consume turns.
-		const last = db.prepare("SELECT profile FROM assignments WHERE rotated = 1 ORDER BY id DESC LIMIT 1").get();
-		profile = last?.profile === "first" ? "second" : "first";
-	}
-	if (!profile) throw new Error("No Antigravity profile is enabled in Orbit.");
-	if (!enabled.includes(profile)) throw new Error(`The ${profile} Antigravity profile is disabled in Orbit.`);
-	db.prepare("INSERT INTO assignments (scope, profile, rotated) VALUES (?, ?, ?)").run(scope, profile, Number(rotate));
-	db.exec("COMMIT");
-	return agents[profile];
-}
-
-export async function profileStatus(): Promise<Record<Profile, number>> {
-	using db = await openStore();
-	db.exec(schema);
-	const counts = db
-		.prepare(`SELECT count(*) FILTER (WHERE profile = 'first') AS first,
-		count(*) FILTER (WHERE profile = 'second') AS second FROM assignments`)
-		.get()!;
-	return { first: Number(counts.first), second: Number(counts.second) };
-}
-
-export async function executorPin(): Promise<string | undefined> {
-	try {
-		const id: unknown = JSON.parse(await readFile(join(homedir(), ".config/pi/orbit.json"), "utf8"))?.executorServer;
-		return typeof id === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ? id : undefined;
-	} catch {
-		return undefined;
-	}
+export function serveRoutes(host: FacetHost<PiRoamPrincipal>) {
+	host.serve(Routes, (_params, self) => {
+		const rows = self.table(Assignments),
+			rotation = self.table(CursorTable);
+		async function initialize(ctx: Parameters<typeof self.tx>[1]) {
+			if (await self.tx(async (tx) => !!(await tx.get(rotation, key)), ctx)) return;
+			const { cursor, slots } = legacyRoutes();
+			await self.tx(async (tx) => {
+				if (await tx.get(rotation, key)) return;
+				for (const row of slots) tx.put(rows, row);
+				tx.put(rotation, cursor);
+			}, ctx);
+		}
+		return {
+			assign: async ({ scope, balance, enabled }, ctx) => {
+				if (!/^[a-f0-9]{64}$/.test(scope)) throw invalid("args", "Invalid route key.");
+				await initialize(ctx);
+				return self.tx(async (tx) => {
+					const assigned = await tx.get(rows, { scope });
+					if (assigned) return assigned.profile;
+					const cursor = { ...(await tx.get(rotation, key))! };
+					const rotate = balance === "auto" && enabled.includes("first") && enabled.includes("second");
+					const profile = rotate ? cursor.next : balance === "auto" ? enabled[0] : balance;
+					if (!profile) throw invalid("args", "No Antigravity profile is enabled in Orbit.");
+					if (!enabled.includes(profile))
+						throw invalid("args", `The ${profile} Antigravity profile is disabled in Orbit.`);
+					advance(cursor, profile, rotate);
+					tx.put(rows, { scope, profile });
+					tx.put(rotation, cursor);
+					return profile;
+				}, ctx);
+			},
+			counts: async (_, ctx) => {
+				await initialize(ctx);
+				return self.tx(async (tx) => {
+					const { first, second } = (await tx.get(rotation, key))!;
+					return { first, second };
+				}, ctx);
+			},
+		};
+	});
 }

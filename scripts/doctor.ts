@@ -8,10 +8,17 @@ import { AgentChat, optionOf } from "../plugins/orbit/acp/chat-client.ts";
 import { localProgram } from "../plugins/orbit/acp/local.ts";
 import { pipeTo } from "../plugins/orbit/acp/process-pipe.ts";
 import { commandOf } from "../plugins/orbit/acp/machine.ts";
-import { preferences, profileStatus } from "../plugins/orbit/provider/routing.ts";
+import { defaultSettings } from "../plugins/orbit/acp/gateway.ts";
 import { randomUUID } from "node:crypto";
 
-const { enabled } = await preferences();
+const settings = await defaultSettings();
+const configured = settings.antigravity as { enabled?: unknown } | undefined;
+const profiles = configured?.enabled ?? ["first", "second"];
+if (!Array.isArray(profiles) || profiles.some((p) => p !== "first" && p !== "second"))
+	throw Error("Check antigravity.enabled in gursh.orbit.json");
+const enabled = (["first", "second"] as const).filter((p) => profiles.includes(p));
+if (process.argv.includes("--counts"))
+	console.log("Assignment counts are now held in Pi's routing table, not the legacy file.");
 const choices = [
 	...enabled.map((p) => (p === "first" ? ("antigravity" as const) : ("antigravity2" as const))),
 	"claude" as const,
@@ -58,7 +65,7 @@ for (const agent of choices) {
 	});
 	let chat: AgentChat | undefined;
 	try {
-		const program = await localProgram(agent);
+		const program = await localProgram(agent, settings);
 		const [file, ...args] = commandOf(program);
 		server.listen(0, "127.0.0.1");
 		await once(server, "listening");
@@ -97,4 +104,3 @@ for (const agent of choices) {
 		await rm(cwd, { recursive: true, force: true, maxRetries: 5 });
 	}
 }
-if (process.argv.includes("--counts")) console.log("Assigned conversations:", await profileStatus());

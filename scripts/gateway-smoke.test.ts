@@ -107,9 +107,9 @@ it("streams Messages using the local Claude config's route and bearer header", a
 	assert.equal(homedir(), home);
 	process.env.SOL_MOCK_KEY = fixture;
 	const config = gatewaySnippet(["claude", "--base-url", `${origin}/anthropic`, "--token-env", "SOL_MOCK_KEY"]);
-	const dir = join(home, ".config", "pi");
+	const dir = join(home, ".config", "pi", "server", "default");
 	await mkdir(dir, { recursive: true });
-	await writeFile(join(dir, "orbit.json"), JSON.stringify(config));
+	await writeFile(join(dir, "gursh.orbit.json"), JSON.stringify(config));
 	const { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: token } = await claudeGatewayEnv();
 	const model = { api: "anthropic-messages", baseUrl, id: "mock-writer" };
 	const message = { id: "msg_mock", role: "assistant", model: model.id, content: [], usage: { input_tokens: 1 } };

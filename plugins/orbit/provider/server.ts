@@ -32,9 +32,13 @@ import { AgentModels, AgentStore, serveAgentStore } from "./store.ts";
 import { AGENT_TITLES } from "../acp/agents.ts";
 import { AgentName } from "../acp/types.ts";
 import { acpPlugin } from "../plugin.ts";
+import { Routes, serveRoutes } from "./routing.ts";
 import { probeOrbit } from "./catalog.ts";
 import {
 	MANUAL,
+	nativeSettings,
+	pinOf,
+	profiles,
 	modeOf,
 	nativeChoice,
 	optedProvider,
@@ -65,15 +69,19 @@ async function checkedMachine(workspace: WorkspaceId, caller: Caller, ctx: Ctx<P
 
 export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): void {
 	serveAgentStore(host);
+	serveRoutes(host);
 	servePermissions(host, self);
 	host.serve(AgentCatalog, (_params, object) => {
+		const config = object.follow(configFile(object, PermissionsFile).attach);
 		const device = object.get(OneThing, { kind: ThisDevice.name });
 		return {
 			probe: async ({ workspace, caller, agent }, ctx) => {
 				const machine = await checkedMachine(workspace, caller, ctx);
 				if (machine !== device.thing.value)
 					throw invalid("args", "Orbit uses local CLI profiles. Choose This device.");
-				return probeOrbit(agent);
+				const settings = nativeSettings(config.value);
+				if (!settings) throw invalid("args", "Fix gursh.orbit.json before refreshing models.");
+				return probeOrbit(agent, settings);
 			},
 		};
 	});
@@ -81,6 +89,7 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 	thingServer(host, CodingAgentKind, {
 		implement: ({ thing, workspace, caller, self: object }) => {
 			const store = object.get(AgentStore, {});
+			const routes = object.get(Routes, {});
 			const catalog = object.get(AgentCatalog, {});
 			const device = object.get(OneThing, { kind: ThisDevice.name });
 			const row = object.liveQuery(store.rows.one, { thing }, { first: 1 });
@@ -98,6 +107,16 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 				setBridge: ({ bridge }, ctx) => store.change({ thing, bridge }, ctx),
 				setBalance: ({ balance }, ctx) => store.change({ thing, balance }, ctx),
 				agent: of((setup) => setup?.agent ?? "claude"),
+				executorServer: object.derive([config], ([state]) => pinOf(state)),
+				assign: async ({ scope }, ctx) => {
+					const { setup } = await store.read({ thing }, ctx);
+					if (setup?.agent !== "antigravity") throw invalid("args", "Use an Antigravity provider.");
+					const settings = nativeSettings(config.value);
+					return routes.assign(
+						{ scope, balance: setup.balance, enabled: settings ? profiles(settings) : [] },
+						ctx,
+					);
+				},
 				modes: object.derive([permissions], ([view]) => view?.modes ?? []),
 				mode: object.derive([permissions], ([view]) => view?.mode ?? ""),
 				info: of((setup) => ({
@@ -122,10 +141,13 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 				authorize: async (_args, ctx) => {
 					const { setup } = await store.read({ thing }, ctx);
 					if (setup === undefined) throw invalid("args", "This coding agent is gone.");
+					const settings = nativeSettings(config.value);
+					if (setup.agent === "claude" && !settings)
+						throw invalid("args", "Fix gursh.orbit.json before launching Claude.");
 					const launch = {
+						...(setup.agent === "claude" && settings?.claude ? { gateway: settings.claude } : {}),
 						thing,
 						device: device.thing.value,
-						balance: setup.balance,
 						bridge: setup.bridge,
 						agent: setup.agent,
 						mode: modeOf(setup),

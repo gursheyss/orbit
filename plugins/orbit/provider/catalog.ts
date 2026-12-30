@@ -8,7 +8,7 @@ import { localProgram } from "../acp/local.ts";
 import { pipeTo } from "../acp/process-pipe.ts";
 import type { AgentName } from "../acp/types.ts";
 import { DEFAULT_MODE, type AgentSetup } from "./contract.ts";
-import { preferences } from "./routing.ts";
+import { profiles, type Settings } from "./permissions.ts";
 
 async function openCodeModels(chat: AgentChat, mode: string): Promise<AgentSetup["models"]> {
 	const current = optionOf(chat.options, "model");
@@ -35,8 +35,8 @@ function profileLabel(agent: AgentName, gateway: boolean) {
 	return agent === "antigravity" ? "Profile 1" : "Profile 2";
 }
 
-export async function probeOne(agent: AgentName): Promise<AgentSetup> {
-	const program = await localProgram(agent);
+export async function probeOne(agent: AgentName, settings: Settings = {}): Promise<AgentSetup> {
+	const program = await localProgram(agent, settings);
 	const folder = await mkdtemp(path.join(tmpdir(), "orbit-check-"));
 	const chat = new AgentChat({
 		agent,
@@ -77,7 +77,7 @@ export async function probeOne(agent: AgentName): Promise<AgentSetup> {
 
 export function commonCatalog(profiles: AgentSetup[]): AgentSetup {
 	const first = profiles[0];
-	if (!first) throw new Error("No Antigravity profiles enabled. Check ~/.config/pi/orbit.json.");
+	if (!first) throw new Error("No Antigravity profiles enabled. Check gursh.orbit.json.");
 	const all = (key: "models" | "modes" | "efforts", value: string) =>
 		profiles.every((p) => p[key].some((row) => row.value === value));
 	const models = first.models.filter((m) => all("models", m.value));
@@ -92,10 +92,11 @@ export function commonCatalog(profiles: AgentSetup[]): AgentSetup {
 	};
 }
 
-export async function probeOrbit(agent: AgentName) {
-	if (agent === "claude" || agent === "opencode") return probeOne(agent);
+export async function probeOrbit(agent: AgentName, settings: Settings = {}) {
+	if (agent === "claude" || agent === "opencode") return probeOne(agent, settings);
 	if (agent !== "antigravity") throw new Error("Add Antigravity, Claude Code or OpenCode in Orbit.");
-	const { enabled, routing } = await preferences();
+	const enabled = profiles(settings),
+		routing = settings.antigravity?.routing ?? "auto";
 	const catalogs = [];
 	for (const profile of enabled) catalogs.push(await probeOne(profile === "first" ? "antigravity" : "antigravity2"));
 	return { ...commonCatalog(catalogs), balance: routing };

@@ -37,6 +37,8 @@ export function remoteMode(agent: AgentName, mode: string) {
 	return NEVER_ASK.includes(mode) || !mode ? DEFAULT_MODE[agent] : mode;
 }
 
+export const Profile = oneOf("first", "second");
+export const Gateway = obj({ baseUrl: str(), tokenEnv: str() });
 export const Balance = oneOf("auto", "first", "second");
 export const BridgeMode = oneOf("on", "off");
 const OrbitAgentV1 = oneOf("antigravity", "claude");
@@ -91,9 +93,17 @@ const CodingAgentKindV1 = acpPlugin.thing("agent", {
 	},
 	input: obj({ agent: OrbitAgentV1 }),
 });
-export const CodingAgentKind = CodingAgentKindV1.evolve((e) => e.state("agent", AgentName), {
+const CodingAgentKindV2 = CodingAgentKindV1.evolve((e) => e.state("agent", AgentName), {
 	input: obj({ agent: OrbitAgent }),
 });
+export const CodingAgentKind = CodingAgentKindV2.evolve((e) =>
+	e
+		.addMembers({
+			state: { executorServer: str() },
+			methods: { assign: method(obj({ scope: str({ min: 64, max: 64 }) }), Profile) },
+		})
+		.changeTick("report", { gives: ["learned", "assign"] }),
+);
 export type CodingAgentId = IdOf<typeof CodingAgentKind>;
 export const CodingAgentId = str<CodingAgentId>();
 
@@ -108,7 +118,7 @@ export const Launch = obj({
 	agent: OrbitAgent,
 	mode: str(),
 	nativeYolo: opt(bool()),
-	balance: Balance,
+	gateway: opt(Gateway),
 	bridge: BridgeMode,
 });
 

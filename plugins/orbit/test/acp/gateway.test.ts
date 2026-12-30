@@ -20,9 +20,9 @@ async function configFile(t: TestContext) {
 	});
 	assert.equal(homedir(), home);
 	delete process.env[tokenEnv];
-	const dir = join(home, ".config", "pi");
+	const dir = join(home, ".config", "pi", "server", "default");
 	await mkdir(dir, { recursive: true });
-	return join(dir, "orbit.json");
+	return join(dir, "gursh.orbit.json");
 }
 
 it("leaves ordinary Claude launches alone until a local claude entry exists", async (t) => {
@@ -33,6 +33,11 @@ it("leaves ordinary Claude launches alone until a local claude entry exists", as
 	assert.deepEqual(await claudeGatewayEnv(), {});
 	await writeFile(file, JSON.stringify({ claude: { baseUrl: `${baseUrl}/`, tokenEnv } }));
 	assert.deepEqual(await claudeGatewayEnv(), { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: "mock-only" });
+	assert.deepEqual(await claudeGatewayEnv({}), {});
+	assert.deepEqual(await claudeGatewayEnv({ claude: { baseUrl: "https://native.invalid", tokenEnv } }), {
+		ANTHROPIC_BASE_URL: "https://native.invalid",
+		ANTHROPIC_AUTH_TOKEN: "mock-only",
+	});
 	assert.equal(process.env[tokenEnv], "mock-only");
 	await rm(file);
 	assert.deepEqual(await claudeGatewayEnv(), {});

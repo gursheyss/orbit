@@ -1,134 +1,122 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { hash } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { it, type TestContext } from "node:test";
-import { promisify } from "node:util";
-import { chooseProfile, preferences, profileStatus, executorPin } from "../../provider/routing.ts";
+import { DatabaseSync } from "node:sqlite";
+import { it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/pi-roam/v1";
+import { testServer } from "@earendil-works/pi-roam/v1/testing";
+import { Routes, legacyRoutes } from "../../provider/routing.ts";
+import { profiles, nativeSettings, pinOf } from "../../provider/permissions.ts";
 
-async function isolated(t: TestContext) {
-	const home = await mkdtemp(join(tmpdir(), "orbit routing-"));
-	const original = process.env.HOME;
-	process.env.HOME = home;
-	t.after(async () => {
-		if (original === undefined) delete process.env.HOME;
-		else process.env.HOME = original;
-		await rm(home, { force: true, recursive: true });
-	});
-	assert.equal(homedir(), home);
-	await mkdir(join(home, ".config/pi"), { recursive: true });
-	const config = join(home, ".config/pi/orbit.json");
-	return {
-		home,
-		config,
-		store: join(home, ".local/state/pi/orbit/routing.sqlite"),
-		set: (antigravity: unknown) => writeFile(config, JSON.stringify({ antigravity, unrelated: 1 })),
-	};
+const key = (value: string) => hash("sha256", value);
+function seed(file: string) {
+	using db = new DatabaseSync(file);
+	db.exec(
+		"CREATE TABLE assignments (id INTEGER PRIMARY KEY,scope TEXT NOT NULL UNIQUE,profile TEXT NOT NULL,rotated INTEGER NOT NULL) STRICT",
+	);
+	const put = db.prepare("INSERT INTO assignments(scope,profile,rotated) VALUES (?,?,?)");
+	put.run(key("balanced"), "first", 1);
+	put.run(key("pinned"), "second", 0);
 }
-
-it("defaults to both profiles, exposes only aggregate counts, and never stores the original scope", async (t) => {
-	const { store } = await isolated(t);
-	assert.deepEqual(await preferences(), { routing: "auto", enabled: ["first", "second"] });
-	assert.deepEqual(await profileStatus(), { first: 0, second: 0 });
-	const scope = "provider/v2:opaque-scope";
-	assert.equal(await chooseProfile(scope), "antigravity");
-	assert.equal(await chooseProfile(scope), "antigravity");
-	assert.equal(await chooseProfile("another"), "antigravity2");
-	assert.equal(await chooseProfile("third"), "antigravity");
-	assert.deepEqual(await profileStatus(), { first: 2, second: 1 });
-	assert.equal((await readFile(store)).includes(scope), false);
+it("does not create or replace a missing or damaged legacy store", async (t) => {
+	const home = await mkdtemp(join(tmpdir(), "orbit-import-"));
+	t.after(() => rm(home, { recursive: true, force: true }));
+	const path = join(home, "routing.sqlite");
+	assert.deepEqual(legacyRoutes(path).slots, []);
+	await assert.rejects(readFile(path), { code: "ENOENT" });
+	await writeFile(path, "corrupt");
+	assert.throws(() => legacyRoutes(path));
+	assert.equal(await readFile(path, "utf8"), "corrupt");
 });
-
-it("sanitizes preferences and preserves the round-robin turn across pins and config changes", async (t) => {
-	const { set } = await isolated(t);
-	await set({ routing: "second", enabled: ["second", "other", "first", "second"], extra: true });
-	assert.deepEqual(await preferences(), { routing: "second", enabled: ["first", "second"] });
-	assert.equal(await chooseProfile("one", "auto"), "antigravity");
-	assert.equal(await chooseProfile("two"), "antigravity2");
-	assert.equal(await chooseProfile("three", "first"), "antigravity");
-	await set({ routing: "invalid", enabled: ["second", "second", 5] });
-	assert.deepEqual(await preferences(), { routing: "auto", enabled: ["second"] });
-	assert.equal(await chooseProfile("four"), "antigravity2");
-	assert.equal(await chooseProfile("one", "second"), "antigravity");
-	await assert.rejects(chooseProfile("five", "first"), /disabled/);
-	await set({ routing: "second", enabled: ["first"] });
-	await assert.rejects(chooseProfile("five"), /disabled/);
-	await set({ enabled: [] });
-	await assert.rejects(chooseProfile("five"), /No Antigravity profile/);
-	assert.equal(await chooseProfile("two"), "antigravity2");
-	await set({});
-	assert.equal(await chooseProfile("five"), "antigravity2");
-	assert.deepEqual(await profileStatus(), { first: 2, second: 3 });
-});
-
-it("keeps existing chats usable but rejects new assignments without leaking invalid JSON", async (t) => {
-	const { config } = await isolated(t);
-	assert.equal(await chooseProfile("existing", "second"), "antigravity2");
-	await writeFile(config, "malformed unrelated setting");
-	assert.equal(await chooseProfile("existing"), "antigravity2");
-	await assert.rejects(chooseProfile("new"), { message: "Invalid JSON in ~/.config/pi/orbit.json." });
-	assert.deepEqual(await profileStatus(), { first: 0, second: 1 });
-});
-
-it("never silently replaces a corrupted assignment store", async (t) => {
-	const { store } = await isolated(t);
-	await chooseProfile("existing");
-	await writeFile(store, "broken assignment store");
-	await assert.rejects(chooseProfile("existing", "second"));
-	await assert.rejects(profileStatus());
-	assert.equal(await readFile(store, "utf8"), "broken assignment store");
-});
-
-async function worker(home: string, keys: string[]): Promise<string[]> {
-	const source = `
-		import { chooseProfile } from ${JSON.stringify(new URL("../../provider/routing.ts", import.meta.url).href)};
-		const profiles = await Promise.all(process.argv.slice(1).map(key => chooseProfile(key)));
-		console.log(JSON.stringify(profiles));
-	`;
-	const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "--eval", source, ...keys], {
-		env: { HOME: home },
+it("reads old pins without changing the store or advancing rotation for a forced profile", async (t) => {
+	const home = await mkdtemp(join(tmpdir(), "orbit-import-"));
+	t.after(() => rm(home, { recursive: true, force: true }));
+	const path = join(home, "routing.sqlite");
+	seed(path);
+	const before = await readFile(path);
+	assert.deepEqual(legacyRoutes(path), {
+		cursor: { id: "global", next: "second", first: 1, second: 1 },
+		slots: [
+			{ scope: key("balanced"), profile: "first" },
+			{ scope: key("pinned"), profile: "second" },
+		],
 	});
-	return JSON.parse(stdout);
-}
-
-it("serializes competing workers and remembers every assignment after restart", async (t) => {
-	const { home, set } = await isolated(t);
-	const groups = Array.from({ length: 6 }, (_, n) => [
-		"shared",
-		...Array.from({ length: 8 }, (_, i) => `${n}-${i}`),
-		"also-shared",
-	]);
-	const results = await Promise.all(groups.map((keys) => worker(home, keys)));
-	const assigned = new Map<string, string>();
-	for (const [n, keys] of groups.entries()) {
-		for (const [i, key] of keys.entries()) {
-			const profile = results[n][i];
-			if (assigned.has(key)) assert.equal(profile, assigned.get(key));
-			assigned.set(key, profile);
-		}
+	assert.deepEqual(await readFile(path), before);
+	{
+		using db = new DatabaseSync(path);
+		db.exec("UPDATE assignments SET profile='invalid' WHERE id=2");
 	}
-	assert.deepEqual(await profileStatus(), { first: 25, second: 25 });
-	await set({ routing: "second", enabled: ["second"] });
-	assert.deepEqual(await worker(home, [...assigned.keys()]), [...assigned.values()]);
-	await set({ routing: "auto" });
-	assert.deepEqual(await worker(home, ["new"]), ["antigravity"]);
+	assert.throws(() => legacyRoutes(path), /Invalid Orbit assignment/);
 });
-
-it("keeps Executor disabled until the exact hosted server ID is set and rechecks it on changes", async (t) => {
-	const { config } = await isolated(t);
-	const id = "12345678-1111-4222-8888-111111111111";
-	assert.equal(await executorPin(), undefined);
-	await writeFile(config, JSON.stringify({ executorServer: id }));
-	assert.equal(await executorPin(), id);
-	assert.deepEqual(await preferences(), { routing: "auto", enabled: ["first", "second"] });
-	for (const invalid of [
-		"{broken",
-		"{}",
-		JSON.stringify({ executorServer: "executor" }),
-		JSON.stringify({ executorServer: [id] }),
-	]) {
-		await writeFile(config, invalid);
-		assert.equal(await executorPin(), undefined);
-	}
+it("defaults to both profiles and no Executor connection; malformed, stale and ambiguous pins stay off", () => {
+	assert.deepEqual(profiles({}), ["first", "second"]);
+	assert.deepEqual(profiles({ antigravity: { enabled: [] } }), []);
+	const file = (value: unknown, kept = false, problems: unknown[] = []) =>
+		({
+			layers: { admin: { kind: "absent" }, pi: { kind: "read", sources: [{ kept }], value } },
+			problems,
+		}) as unknown as Parameters<typeof nativeSettings>[0];
+	const executorServer = "12345678-1111-4222-8888-111111111111";
+	assert.equal(pinOf(file({ executorServer })), executorServer);
+	for (const bad of [
+		file({}),
+		file({ executorServer: "executor" }),
+		file({ executorServer }, true),
+		file({ executorServer }, false, [{}]),
+	])
+		assert.equal(pinOf(bad), "");
 });
+it(
+	"imports once into a real Pi, serializes concurrent assignments and retains the cursor on restart",
+	{ timeout: 60000 },
+	async (t) => {
+		const plugin = fileURLToPath(new URL("../../", import.meta.url));
+		const home = await mkdtemp(join(plugin, "../../.orbit-test-"));
+		const copy = join(home, "candidate");
+		let stop = async () => {};
+		t.after(async () => {
+			await stop();
+			await rm(home, { recursive: true, force: true });
+		});
+		await cp(plugin, copy, { recursive: true, filter: (src) => !src.includes("node_modules") });
+		for (const dep of ["@agentclientprotocol/sdk", "zod"])
+			await cp(join(plugin, "node_modules", dep), join(copy, "node_modules", dep), { recursive: true });
+		const state = join(copy, "provider/routing.ts");
+		await writeFile(state, (await readFile(state, "utf8")).replaceAll("homedir()", JSON.stringify(home)));
+		const folder = join(home, ".local/state/pi/orbit");
+		await mkdir(folder, { recursive: true });
+		const legacy = join(folder, "routing.sqlite");
+		seed(legacy);
+		let server = await testServer({ plugins: [copy] }, context);
+		stop = () => server.close(context);
+		const assign = (
+			name: string,
+			balance: "auto" | "first" | "second" = "auto",
+			enabled: ("first" | "second")[] = ["first", "second"],
+		) =>
+			server.host.root(
+				async (ctx) => (await ctx.get(Routes, {})).assign({ scope: key(name), balance, enabled }, ctx),
+				context,
+			);
+		const counts = () => server.host.root(async (ctx) => (await ctx.get(Routes, {})).counts({}, ctx), context);
+		assert.equal(await assign("balanced", "second", []), "first");
+		assert.equal(await assign("pinned", "first"), "second");
+		assert.equal(await assign("one"), "second");
+		assert.equal(await assign("two", "first"), "first");
+		const names = Array.from({ length: 50 }, (_, i) => String(i));
+		const results = await Promise.all([...names, ...names].map((n) => assign(n)));
+		assert.deepEqual(results.slice(0, 50), results.slice(50));
+		assert.deepEqual(await counts(), { first: 27, second: 27 });
+		await assert.rejects(assign("blocked", "first", ["second"]), /disabled/);
+		await assert.rejects(assign("blocked", "auto", []), /No Antigravity/);
+		await writeFile(legacy, "no second import");
+		server = await server.restart(context);
+		assert.equal(await assign("pinned"), "second");
+		assert.equal(await assign("new"), "first");
+		assert.deepEqual(await counts(), { first: 28, second: 27 });
+		assert.deepEqual(server.errors, []);
+	},
+);

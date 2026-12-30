@@ -6,7 +6,7 @@ import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-r
 import { ACP_API, ALLOW_ALL, IMAGE_TOOL, STEP_TOOL } from "../../provider/contract.ts";
 import { AgentChat, type Pipe, type Step } from "../../acp/chat-client.ts";
 import { pipeTo } from "../../acp/process-pipe.ts";
-import { respond } from "../../provider/stream-response.ts";
+import { respond, type Turn } from "../../provider/stream-response.ts";
 
 const FAKE = fileURLToPath(new URL("../fixtures/fake-agent.ts", import.meta.url));
 const model: Model<Api> = {
@@ -29,11 +29,13 @@ let now = 1;
 let mode = "";
 const newChat = ({
 	resume,
+	interruptedThrough,
 	activity = () => {},
 	agent,
 	initialMode = "",
 }: {
 	resume?: string | undefined;
+	interruptedThrough?: number;
 	activity?: () => void;
 	agent?: "codex";
 	initialMode?: string;
@@ -43,6 +45,7 @@ const newChat = ({
 		activity,
 		agent,
 		resume,
+		interruptedThrough,
 		open: async () => pipeTo(process.execPath, [FAKE, initialMode], { cwd: tmpdir(), env: {} }),
 	});
 beforeEach(() => {
@@ -54,10 +57,11 @@ beforeEach(() => {
 afterEach(() => chat.close());
 
 const user = (content: string) => messages.push({ role: "user", content, timestamp: now++ });
-async function ask(signal?: AbortSignal): Promise<AssistantMessage> {
+async function ask(signal?: AbortSignal, dispatch?: Turn["dispatch"]): Promise<AssistantMessage> {
 	const answer = await respond(model, async () => ({
 		chat,
 		name: "codex",
+		...(dispatch ? { dispatch } : {}),
 		choice: { model: "b", effort: undefined, mode },
 		messages: [...messages],
 		signal,
@@ -236,6 +240,38 @@ it("goes on with its session after a restart, saying nothing twice", async () =>
 	user("echo");
 	assert.deepEqual(textOf(await ask()), ["echo"]);
 	assert.equal(chat.session, "s1");
+});
+
+it("does not send the prompt when the Durable dispatch checkpoint fails", async () => {
+	user("echo");
+	const result = await ask(undefined, async (id, through) => {
+		assert.equal(id, "codex/s1");
+		assert.equal(through, messages.at(-1)?.timestamp);
+		assert.equal(chat.working, false);
+		throw Error("checkpoint unavailable");
+	});
+	assert.equal(result.errorMessage, "checkpoint unavailable");
+	assert.equal(chat.heard, 0);
+	assert.equal(chat.working, false);
+	assert.equal(chat.peek(), undefined);
+});
+
+it("a cold retry after dispatch without a committed assistant entry needs a fresh input", async () => {
+	user("old input");
+	const sent = messages.at(-1)!.timestamp;
+	chat.close();
+	chat = newChat({ resume: "s1", interruptedThrough: sent });
+	const delivered: number[] = [];
+	const attempt = () =>
+		ask(undefined, async (_, through) => {
+			delivered.push(through);
+		});
+	assert.match((await attempt()).errorMessage ?? "", /send a new message/);
+	assert.deepEqual(delivered, []);
+	user("echo");
+	const fresh = messages.at(-1)!.timestamp;
+	assert.deepEqual(textOf(await attempt()), ["echo"]);
+	assert.deepEqual(delivered, [fresh]);
 });
 
 it("stops retries structurally while preserving the connection diagnostic", async () => {

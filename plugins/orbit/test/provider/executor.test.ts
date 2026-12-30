@@ -110,8 +110,9 @@ it("uses byte-bounded, lossless pages scoped to a turn without re-executing or l
 		page = later!.text;
 	}
 	assert.equal(result, JSON.stringify(raw));
-	ex.beginTurn();
-	assert.equal(ex.page(key, 0), undefined);
+	const next = new ExecutorReplies(server);
+	assert.notEqual(next.parent, ex.parent);
+	assert.equal(next.page(key, 0), undefined);
 	const error = ex.result(
 		name,
 		{},
@@ -119,4 +120,41 @@ it("uses byte-bounded, lossless pages scoped to a turn without re-executing or l
 	);
 	assert.equal(error.isError, true);
 	assert.equal(text(error), "Connection unavailable");
+});
+
+it("restores only unexpired interaction metadata, consumes before dispatch, never saves the approval URL or form", async () => {
+	const original = new ExecutorReplies(server);
+	let saved: import("../../provider/checkpoints.ts").Interaction[] = [];
+	original.restore([], async (items) => {
+		saved = items;
+	});
+	original.result(
+		name,
+		{ operation: "tasks.get" },
+		{
+			content: [],
+			structuredContent: {
+				status: "input-required",
+				requestId: "a",
+				approvalUrl: "https://private.invalid/secret",
+				message: "private question",
+			},
+		},
+	);
+	await original.flush();
+	assert.equal(saved.length, 1);
+	assert.doesNotMatch(JSON.stringify(saved), /private|secret/);
+	const restarted = new ExecutorReplies(server);
+	restarted.restore([...saved, { ...saved[0], requestId: "expired", expires: 0 }], async (items) => {
+		saved = items;
+	});
+	assert.equal(restarted.reserve({ requestId: "expired" }), undefined);
+	assert.equal(restarted.reserve({ requestId: "a", response: { action: "accept" } }), undefined);
+	const args = { requestId: "a" };
+	const release = restarted.reserve(args);
+	assert.ok(release);
+	assert.ok(await restarted.consume(args));
+	release();
+	assert.deepEqual(saved, []);
+	assert.equal(restarted.reserve(args), undefined);
 });

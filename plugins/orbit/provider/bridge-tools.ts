@@ -1,6 +1,6 @@
 // The bridge is a caller of Pi tools, not a second registry and never a script runner.
 import { executorName, executorTool, moreTool, type ExecutorReplies } from "./executor.ts";
-import { executorPin } from "./routing.ts";
+
 import { setTimeout as delay } from "node:timers/promises";
 import { hash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/pi-roam/v1";
@@ -109,9 +109,9 @@ export async function executorCatalog(binding: Binding, pin: string | undefined)
 	return entries.length ? hash("sha256", JSON.stringify(entries)) : "";
 }
 
-async function linked(binding: Binding) {
+function linked(binding: Binding) {
 	const ex = binding.executor;
-	return ex && ex.pin === (await executorPin()) ? ex : undefined;
+	return ex && ex.pin === ex.currentPin() ? ex : undefined;
 }
 
 export async function listTools(binding: Binding) {
@@ -129,7 +129,7 @@ export async function listTools(binding: Binding) {
 					"Start a Pi subagent with your current model and folder, including its native tools. Give it a name and task. Not a sandbox.";
 			return { name, description, inputSchema: { ...parameters, properties: Object.fromEntries(fields) } };
 		});
-	const ex = caller === "main" ? await linked(binding) : undefined;
+	const ex = caller === "main" ? linked(binding) : undefined;
 	if (!ex) return native;
 	const remote = tools.flatMap((tool) => {
 		const spec = executorTool(tool, ex.pin);
@@ -141,7 +141,7 @@ export async function listTools(binding: Binding) {
 export async function callTool(binding: Binding, wire: string, args: JsonObject): Promise<CallToolResult | undefined> {
 	const more = wire === "executor_more";
 	const routed = executorName(wire);
-	const ex = more || routed ? await linked(binding) : undefined;
+	const ex = more || routed ? linked(binding) : undefined;
 	if ((more || routed) && !ex) return;
 	const page =
 		more && typeof args.key === "string" && typeof args.offset === "number"
@@ -182,7 +182,8 @@ async function dispatch(
 	// and records the result under the generation, without adding an assistant/tool message.
 	const task = await durable.commit(async (tx) => {
 		const caller = await scope(tx, binding);
-		if (binding.enabled?.() === false || (ex ? caller !== "main" : !allowed(tool, caller))) return undefined;
+		if (binding.enabled?.() === false || (ex ? caller !== "main" || linked(binding) !== ex : !allowed(tool, caller)))
+			return undefined;
 		signal.throwIfAborted();
 		const index = await tx.doc(NestedCallDoc, parent, key, null);
 		const id = await tx.createTask(
@@ -217,11 +218,13 @@ async function dispatch(
 	if (ex && result?.taskId === task && result.structuredOutput !== undefined) {
 		if (
 			parentCallId !== ex.parent ||
-			!(await linked(binding)) ||
+			!linked(binding) ||
 			!(await available(binding)).some((t) => t.name === name && executorTool(t, ex.pin))
 		)
 			return;
-		return ex.result(name, args, result.structuredOutput);
+		const reply = ex.result(name, args, result.structuredOutput);
+		await ex.flush();
+		return reply;
 	}
 	if (!result || result.taskId !== task || result.isError || result.structuredOutput === undefined) {
 		// Do not export internal exceptions, diagnostics, UI details or task ids over MCP.

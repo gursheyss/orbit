@@ -11,9 +11,10 @@ import {
 	type JsonObject,
 	type Tool,
 } from "@earendil-works/pi-roam/v1/worker";
+import { wordsOf } from "../acp/protocol-parse.ts";
 import { PermissionRequest } from "./contract.ts";
 import type { AgentName } from "../acp/types.ts";
-import { executorPin } from "./routing.ts";
+import type { Interaction } from "./checkpoints.ts";
 
 const prefix = "mcp__executor__";
 const advertised = new Map([
@@ -71,16 +72,14 @@ export function readOnly(name: string, args: JsonObject) {
 	const path = args.calls.path;
 	return typeof path === "string" && path.startsWith("tools.capy.") && reads.has(path.slice("tools.capy.".length));
 }
-function reviewTitle(name: string, args: JsonObject) {
+function operation(name: string, args: JsonObject) {
 	const action =
 		name === prefix + "capy"
 			? args.operation
 			: name === prefix + "call" && isRecord(args.calls)
 				? args.calls.path
 				: undefined;
-	const label =
-		typeof action === "string" && /^[A-Za-z0-9_.-]{1,160}$/.test(action) ? action : name.slice(prefix.length);
-	return `Allow Executor ${label} once?`;
+	return typeof action === "string" && /^[A-Za-z0-9_.-]{1,160}$/.test(action) ? action : name.slice(prefix.length);
 }
 const parentPrefix = "orbit-executor:";
 export function executorGate(
@@ -91,11 +90,12 @@ export function executorGate(
 		beforeTool: async (call, api, ctx) => {
 			const parent = call.parent?.callId;
 			if (!parent?.startsWith(parentPrefix)) return;
-			const pin = await executorPin();
+
 			const agent = await api.agent(ctx);
 			const id = agent.model?.provider ?? "";
 			const provider = agents.get(id);
 			const current = live(String(api.conversationId), id);
+			const pin = current?.currentPin();
 			const tool = agent.callable.find(({ name }) => name === call.name);
 			if (
 				!pin ||
@@ -125,7 +125,7 @@ export function executorGate(
 						why: "Orbit · Hosted Executor",
 						input: {
 							agent: provider,
-							title: reviewTitle(call.name, call.arguments),
+							title: `Allow Executor ${operation(call.name, call.arguments)} once?`,
 							detail,
 							changes: [],
 							answers: [
@@ -149,6 +149,10 @@ export function executorGate(
 				result.value.result.choice !== "once"
 			)
 				return { block: "Executor operation not approved" };
+			if (resume && !(await current.consume(call.arguments)))
+				return { block: "Executor interaction is no longer available" };
+			if (current.currentPin() !== pin || live(String(api.conversationId), id) !== current)
+				return { block: "Executor authorization changed" };
 		},
 	});
 }
@@ -157,22 +161,41 @@ const pageSize = 6500;
 const pageBudget = 2 * 1024 * 1024;
 export class ExecutorReplies {
 	readonly #pages = new Map<string, { text: string; name: string }>();
-	readonly #pending = new Map<string, JsonObject>();
-	readonly #resuming = new Set<string>();
-	parent = parentPrefix + randomUUID();
-	readonly pin: string;
-	constructor(pin: string) {
-		this.pin = pin;
+	readonly #pending = new Map<string, Interaction>();
+	readonly currentPin: () => string | undefined;
+	#changed = false;
+	#save: ((pending: Interaction[]) => Promise<void>) | undefined;
+	restore(pending: Interaction[], save: (pending: Interaction[]) => Promise<void>) {
+		this.#pending.clear();
+		this.#changed = false;
+		this.#save = save;
+		for (const item of pending) if (item.expires > Date.now()) this.#pending.set(item.requestId, item);
 	}
-	beginTurn() {
-		this.parent = parentPrefix + randomUUID();
-		this.#pages.clear();
+	async flush() {
+		if (!this.#changed) return;
+		this.#changed = false;
+		await this.#save?.([...this.#pending.values()]);
+	}
+	async consume(args: JsonObject) {
+		if (!this.#save || !this.review(args)) return false;
+		this.#pending.delete(args.requestId as string);
+		await this.#save([...this.#pending.values()]);
+		return true;
+	}
+	readonly #resuming = new Set<string>();
+	readonly parent = parentPrefix + randomUUID();
+	readonly pin: string;
+	constructor(pin: string, currentPin: () => string | undefined = () => pin) {
+		this.currentPin = currentPin;
+		this.pin = pin;
 	}
 	mayResume(args: JsonObject) {
 		const { requestId, response } = args;
 		if (typeof requestId !== "string" || !this.#pending.has(requestId)) return false;
 		if (Object.keys(args).some((k) => k !== "requestId" && k !== "response")) return false;
-		if (typeof this.#pending.get(requestId)?.approvalUrl === "string") return response === undefined;
+		const item = this.#pending.get(requestId)!;
+		if (item.expires <= Date.now()) return false;
+		if (item.viaUrl) return response === undefined;
 		return (
 			isRecord(response) &&
 			Object.keys(response).every((key) => key === "action" || key === "content") &&
@@ -218,9 +241,29 @@ export class ExecutorReplies {
 		if (name === prefix + "resume" && typeof args.requestId === "string" && raw.isError !== true)
 			this.#pending.delete(args.requestId);
 		const paused = isRecord(value) && (value.status === "approval-required" || value.status === "input-required");
-		if (paused && typeof value.requestId === "string" && JSON.stringify(value).length <= 20000) {
-			if (this.#pending.size >= 16) this.#pending.delete(this.#pending.keys().next().value!);
-			this.#pending.set(value.requestId, value);
+		if (
+			paused &&
+			!raw.isError &&
+			typeof value.requestId === "string" &&
+			/^[a-zA-Z0-9_.:-]{1,512}$/.test(value.requestId) &&
+			JSON.stringify(value).length <= 20000
+		) {
+			const viaUrl = typeof value.approvalUrl === "string";
+			const message =
+				!viaUrl && typeof value.message === "string" && wordsOf(value.message, "") === value.message
+					? value.message
+					: undefined;
+			this.#changed = true;
+			if (this.#pending.size >= 16 && !this.#pending.has(value.requestId))
+				this.#pending.delete(this.#pending.keys().next().value!);
+			this.#pending.set(value.requestId, {
+				requestId: value.requestId,
+				status: String(value.status),
+				viaUrl,
+				...(message ? { message } : {}),
+				operation: operation(name, args),
+				expires: Date.now() + 15 * 60_000,
+			});
 		}
 		const body =
 			value !== undefined

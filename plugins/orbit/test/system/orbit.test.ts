@@ -42,11 +42,12 @@ it(
 			await cp(join(plugin, "node_modules", dep), join(copy, "node_modules", dep), { recursive: true });
 		const folder = join(dir, "project");
 		await mkdir(folder);
+		const actions = join(dir, "fixture-actions");
 		const state = join(copy, "provider/routing.ts");
 		await writeFile(state, (await readFile(state, "utf8")).replaceAll("homedir()", JSON.stringify(dir)));
 		await writeFile(
 			join(copy, "acp/local.ts"),
-			`export const localProgram=async (profile:string)=>({file:${JSON.stringify(process.execPath)},args:[${JSON.stringify(join(copy, "test/fixtures/orbit-agent.ts"))},profile],env:{}});`,
+			`export const localProgram=async (profile:string)=>({file:${JSON.stringify(process.execPath)},args:[${JSON.stringify(join(copy, "test/fixtures/orbit-agent.ts"))},profile,${JSON.stringify(actions)}],env:{}});`,
 		);
 		const page =
 			process.env.ORBIT_BROWSER === "1"
@@ -60,7 +61,7 @@ it(
 						context,
 					)
 				: undefined;
-		const server = page?.server ?? (await testServer({ plugins: [copy] }, context));
+		let server = page?.server ?? (await testServer({ plugins: [copy] }, context));
 		stop = () => (page ? page.close(context) : server.close(context));
 		const me = await owner(server, context);
 		const by = { kind: "person", person: me.person } as const;
@@ -105,7 +106,7 @@ it(
 			chats.push(sessionOf(named.workspace));
 			return { sessions: chats, workspace, thing, other, root };
 		}, context);
-		const connection = await server.client(me, context);
+		let connection = await server.client(me, context);
 		async function check(
 			index: number,
 			turn: number,
@@ -134,6 +135,7 @@ it(
 				const feed = await ctx.get(AgentConversation, { session, conversation });
 				if (input)
 					await withTicks(feed, "send")!.submit({ parts: [input], whenBusy: "steer", requestId: uuidv7() }, ctx);
+				if (input === "Hold after dispatch" || input === "Executor wait") return;
 				const read = withTicks(feed, "read")!;
 				const view = await until(
 					read.view,
@@ -142,9 +144,13 @@ it(
 				);
 				const entry = (view as ConversationView).entries.filter((e) => e.kind === "pi.assistant").at(-1);
 				const actual = JSON.stringify(entry?.model);
+				if (input === "Crash after dispatch" || suffix === "interrupted") {
+					assert.match(actual ?? "", /ACP outcome unknown|Previous ACP turn interrupted/i);
+					return;
+				}
 				const profile = change ?? ["antigravity", "antigravity2", "claude", "opencode"][index];
 				const expected = suffix === "off" ? "Error: disabled (restored)" : `messaging ready${suffix}`;
-				assert.ok(actual?.includes(`${profile}: ${expected}`), actual?.slice(0, 900));
+				assert.ok(actual?.includes(`${profile}: ${expected}`), `turn ${index}/${turn}: ${actual}`);
 			}, context);
 		}
 		async function expectTitle(index: number, name: string) {
@@ -274,9 +280,14 @@ it(
 			const ref = await ctx.get(McpServerKind.contract, { workspace, thing: serverId });
 			await until(withTicks(ref, "read")!.status, (v) => v.kind === "connected", within("fixture MCP ready", ctx));
 		}, context);
-		const settings = join(dir, ".config/pi/orbit.json");
-		await mkdir(join(dir, ".config/pi"), { recursive: true });
-		await writeFile(settings, JSON.stringify({ executorServer: serverId }));
+		async function configurePin(executorServer: string) {
+			await writeFile(config, JSON.stringify({ dangerouslySkipPermissionsFor: thing, executorServer }));
+			await connection.root(async (ctx) => {
+				const ref = await ctx.get(CodingAgentKind.contract, { workspace, thing });
+				await until(ref.executorServer, (value) => value === executorServer, within("Executor pin", ctx));
+			}, context);
+		}
+		await configurePin(serverId);
 		await check(3, 3, "Executor read", " / confirmed");
 		await check(2, 3, "Executor read", " / confirmed");
 		await connection.root(async (ctx) => {
@@ -285,17 +296,18 @@ it(
 		}, context);
 		await check(2, 4, "Executor read", " / unavailable");
 		await check(3, 4, "Verify subagent.", " / subagent");
-		async function approve(choice: string, revoke = false, resume = false) {
-			await connection.root(async (ctx) => {
+		async function approve(choice: "once" | "deny" | "wait", revoke = false, resume = false) {
+			return connection.root(async (ctx) => {
 				const inbox = await ctx.get(RequestInbox, {});
 				for (let n = 0; n < 80; n++) {
 					const { rows } = await inbox.actionablePage({ limit: 5 }, ctx);
 					if (rows.length) {
 						const row = rows[0]!;
 						const input = JSON.stringify(row.input);
-						assert.ok(input.includes(resume ? "Read fixture task?" : "threads.rename"));
-						if (resume) assert.ok(input.includes("accept"));
-						if (revoke) await writeFile(settings, JSON.stringify({ executorServer: uuidv7() }));
+						assert.ok(input.includes(resume ? "tasks.get" : "threads.rename"));
+						if (resume) assert.ok(input.includes("accept") && input.includes("Read fixture task?"));
+						if (choice === "wait") return row.request;
+						if (revoke) await configurePin(uuidv7());
 						const card = await ctx.get(Request, { request: row.request });
 						await withTicks(card, "respond")!.answer({ answer: { choice } }, ctx);
 						return;
@@ -308,19 +320,57 @@ it(
 		await Promise.all([check(0, 13, "Executor write", " / denied"), approve("deny")]);
 		assert.deepEqual(hosted.calls, ["captains.list", "captains.list"]);
 		await Promise.all([check(0, 14, "Executor write", " / confirmed"), approve("once")]);
-		await check(0, 15, "Executor pause", " / paused");
-		await Promise.all([check(0, 16, "Executor resume", " / denied"), approve("deny", false, true)]);
-		await Promise.all([check(0, 17, "Executor resume", " / confirmed"), approve("once", false, true)]);
-		await check(0, 18, "Executor resume", " / denied");
-		await Promise.all([check(0, 19, "Executor write", " / denied"), approve("once", true)]);
-		await check(0, 20, "Executor read", " / unavailable");
+		await check(0, 16, "Executor pause", " / paused");
+		if (!page) {
+			await check(3, 5, "Executor wait");
+			const interruptedRequest = await approve("wait");
+			assert.ok(interruptedRequest);
+			assert.deepEqual(server.errors, []);
+			server = await server.restart(context);
+			connection = await server.client(me, context);
+			await connection.root(async (ctx) => {
+				const ref = await ctx.get(McpServerKind.contract, { workspace, thing: serverId });
+				await until(withTicks(ref, "read")!.status, (v) => v.kind === "connected", within("reconnected", ctx));
+			}, context);
+			await check(3, 5, null, "interrupted");
+			assert.deepEqual(hosted.calls, ["captains.list", "captains.list", "threads.rename", "tasks.get"]);
+			await connection.root(async (ctx) => {
+				const inbox = await ctx.get(RequestInbox, {});
+				const { rows } = await inbox.actionablePage({ limit: 5 }, ctx);
+				if (rows.length) {
+					assert.equal(rows.length, 1);
+					assert.equal(rows[0].request, interruptedRequest);
+					const stale = await ctx.get(Request, { request: interruptedRequest });
+					await withTicks(stale, "respond")!.answer({ answer: { choice: "once" } }, ctx);
+				}
+			}, context);
+		}
+		await Promise.all([check(0, 17, "Executor resume", " / denied"), approve("deny", false, true)]);
+		await Promise.all([check(0, 18, "Executor resume", " / confirmed"), approve("once", false, true)]);
+		await check(0, 19, "Executor resume", " / denied");
+		await Promise.all([check(0, 20, "Executor write", " / denied"), approve("once", true)]);
+		await check(0, 21, "Executor read", " / unavailable");
 		assert.deepEqual(hosted.calls, ["captains.list", "captains.list", "threads.rename", "tasks.get", "resume"]);
 		await writeFile(config, "{broken");
 		await permission("default");
-		await check(0, 21, "Check permission flag.", " / normal / resumed");
+		await check(0, 22, "Check permission flag.", " / normal / resumed");
 		await expectTitle(0, "One");
 		await expectTitle(2, "Understanding maple leaves");
 		await rm(config);
+		if (!page) {
+			await check(3, 6, "Crash after dispatch");
+			await check(3, 7, "Check restore.", " / restored");
+			await check(3, 8, "Hold after dispatch");
+			const expected = "Crash after dispatch\nHold after dispatch\n";
+			for (let n = 0; n < 100 && (await readFile(actions, "utf8")) !== expected; n++) await delay(50);
+			assert.equal(await readFile(actions, "utf8"), expected);
+			assert.deepEqual(server.errors, []);
+			server = await server.restart(context);
+			connection = await server.client(me, context);
+			await check(3, 8, null, "interrupted");
+			await check(3, 9, "Check restore.", " / restored");
+			assert.equal(await readFile(actions, "utf8"), expected);
+		}
 		assert.deepEqual(server.errors, []);
 	},
 );

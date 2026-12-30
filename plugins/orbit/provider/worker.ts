@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, hash } from "node:crypto";
 import {
 	contribute,
 	type Context,
@@ -19,7 +19,6 @@ import { conversationId, conversationKey, type ConversationKey } from "@earendil
 import {
 	GenerationTask,
 	hook,
-	type Message,
 	type TaskId,
 	raiseAsAgents,
 	RequestSettled,
@@ -52,7 +51,7 @@ import { AGENT_TITLES } from "../acp/agents.ts";
 import { localProgram } from "../acp/local.ts";
 import { executorGate, ExecutorReplies } from "./executor.ts";
 import { executorCatalog, type Binding } from "./bridge-tools.ts";
-import { chooseProfile, executorPin } from "./routing.ts";
+import { prepare, checkpoints, type Progress } from "./checkpoints.ts";
 import { createBridge } from "./bridge.ts";
 import { machinePipe } from "../acp/machine.ts";
 import { AgentChat, type Step } from "../acp/chat-client.ts";
@@ -60,21 +59,18 @@ import type { AgentName } from "../acp/types.ts";
 import { titleWriter } from "./titles.ts";
 import { respond } from "./stream-response.ts";
 
-import { previous, receiptOf, restore, scopeOf, type Receipt } from "./continuity.ts";
-const MARK = `\u0001gursh.orbit:${uuidv7()}:`;
-
+import { restore, scopeOf } from "./continuity.ts";
 const IDLE_MS = 10 * 60_000;
 const OUTPUT_MAX = 50_000;
 
 type Desk = {
 	activity?: () => void;
 	enabled: Map<string, () => boolean>;
+	pin: Map<string, () => string | undefined>;
+	assign: Map<string, (scope: string) => Promise<"first" | "second">>;
 	context: Context;
 	session: string;
-	requests: Map<
-		string,
-		{ parent: TaskId; provider: string; conversation: ConversationKey; receipt: Receipt | undefined }
-	>;
+	requests: Map<string, { parent: TaskId; provider: string; conversation: ConversationKey; state: Progress }>;
 	settings: () => SessionSettings | undefined | null;
 	harness: () => OpenHarness | undefined;
 	starter: () => MachineProcessStarter | undefined;
@@ -87,7 +83,8 @@ type Kept = {
 	readonly scope: string;
 	readonly chat: AgentChat;
 	readonly nativeYolo: boolean;
-	readonly executor: ExecutorReplies | undefined;
+	readonly route: string;
+	executor: ExecutorReplies | undefined;
 	readonly catalog: string;
 	idle: NodeJS.Timeout | undefined;
 };
@@ -95,6 +92,8 @@ type Kept = {
 export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): void {
 	const desk: Desk = {
 		enabled: new Map(),
+		pin: new Map(),
+		assign: new Map(),
 		context: BACKGROUND_CONTEXT,
 		session: "",
 		requests: new Map(),
@@ -145,8 +144,18 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 			learn.clear();
 			agents.clear();
 			enabled.clear();
+			desk.pin.clear();
+			desk.assign.clear();
 			for (const { thing, ref } of things) {
 				agents.set(thing, ref.agent.value);
+				desk.pin.set(thing, () =>
+					ref.state.value.kind === "live" ? ref.executorServer.value || undefined : undefined,
+				);
+				desk.assign.set(thing, async (scope) => {
+					if (ref.state.value.kind !== "live" || !ref.authorize || !ref.assign)
+						throw Error("Cannot assign an Antigravity profile here.");
+					return ref.assign({ scope }, desk.context);
+				});
 				enabled.set(thing, () => ref.state.value.kind === "live" && ref.bridge.value === "on");
 				learn.set(thing, (model, size) => {
 					const what = `${thing}/${model}/${size}`;
@@ -171,23 +180,22 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 						return kept?.parent !== undefined && enabled.get(provider)?.() ? kept.executor : undefined;
 					}),
 					hook(GenerationTask, {
-						beforeRequest: async ({ messages }, api, context) => {
+						beforeRequest: async (_, api, context) => {
 							const { model } = await api.agent(context);
-							if (model === undefined || !agents.has(model.provider)) return undefined;
-							const conversation = conversationKey(api.conversationId);
-							const token = `${MARK}${conversation}`;
-							const visible = receiptOf(messages, model.provider);
-							const receipt =
-								chats.has(`${conversation}/${model.provider}`) &&
-								visible?.id.startsWith(`${model.provider}/v2:`)
-									? visible
-									: await previous(api, model.provider, context);
-							desk.requests.set(token, { conversation, receipt, parent: api.taskId, provider: model.provider });
-							const mark: Message = { role: "user", content: token, timestamp: 0 };
-							return { messages: [...messages, mark] };
+							const harness = desk.harness();
+							if (!model || !agents.has(model.provider) || !harness) return;
+							const { session, state } = await prepare(harness.durable, api, model.provider, context);
+							desk.requests.set(session, {
+								conversation: conversationKey(api.conversationId),
+								state,
+								parent: api.taskId,
+								provider: model.provider,
+							});
+							return undefined;
 						},
 						onRunEnd: (_end, api) => {
-							desk.requests.delete(`${MARK}${api.conversationId}`);
+							for (const [id, request] of desk.requests)
+								if (request.conversation === conversationKey(api.conversationId)) desk.requests.delete(id);
 							for (const key of steps.keys()) if (key.startsWith(`${api.conversationId}/`)) steps.delete(key);
 							for (const [key, held] of chats)
 								if (key.startsWith(`${api.conversationId}/`)) {
@@ -219,28 +227,41 @@ function provider(
 			if (checkValue(Launch, given) !== undefined) throw new Error("The agent can't be started here.");
 
 			const launch = given as Static<typeof Launch>;
-			const last = context.messages.at(-1);
-			const token =
-				last?.role === "user" && last.timestamp === 0 && typeof last.content === "string" ? last.content : "";
-			const request = desk.requests.get(token);
-			desk.requests.delete(token);
+			const session = options?.sessionId ?? "";
+			const request = desk.requests.get(session);
+			desk.requests.delete(session);
 			if (!request || request.provider !== launch.thing)
 				throw new Error(
 					"Orbit only handles turns in a Pi conversation. Choose a native provider for standalone inference.",
 				);
 			const { conversation, parent } = request;
-			const messages = context.messages.slice(0, -1);
+			const messages = context.messages;
 			const harness = desk.harness();
 			if (harness === undefined) throw new Error("The session is still starting. Try again.");
 			const at = await harness.location(conversation, desk.context);
 			if (!at || at.machine !== launch.device) throw new Error("Orbit requires a folder on This device.");
 			const key = `${conversation}/${launch.thing}`;
 			const identity = `${desk.session}/${conversation}`;
-			const slot = scopeOf(launch.thing, identity, undefined, sessionScope(launch.thing, at));
-			const profile = launch.agent === "antigravity" ? await chooseProfile(slot, launch.balance) : launch.agent;
-			const scope = scopeOf(launch.thing, identity, profile, sessionScope(launch.thing, at));
-			const saved = restore(request.receipt, scope, launch.thing);
-			if (request.receipt && (!saved || !request.receipt.id.startsWith(`${scope}/`)))
+			const folder = sessionScope(launch.thing, at);
+			const slot = scopeOf(launch.thing, identity, undefined, folder);
+			const assign = desk.assign.get(launch.thing);
+			if (!assign) throw Error("The provider is no longer available.");
+			const profile =
+				launch.agent !== "antigravity"
+					? launch.agent
+					: (await assign(hash("sha256", slot))) === "first"
+						? "antigravity"
+						: "antigravity2";
+			const checkpoint = checkpoints(
+				harness.durable,
+				conversationId(conversation),
+				launch.thing,
+				parent,
+				desk.context,
+			);
+			const scope = scopeOf(launch.thing, identity, profile, folder);
+			const saved = restore(request.state.receipt, scope, launch.thing);
+			if (request.state.receipt && (!saved || !request.state.receipt.id.startsWith(`${scope}/`)))
 				throw new Error(
 					"The profile or working folder has changed. Start a new conversation instead of resuming a different agent.",
 				);
@@ -253,24 +274,22 @@ function provider(
 				parent,
 				signal: desk.context.abortSignal ?? AbortSignal.any([]),
 			};
-			const active = kept?.parent === parent && kept?.bridge;
-			const pin = active ? kept?.executor?.pin : launch.bridge === "on" ? await executorPin() : undefined;
+			const route = JSON.stringify(launch.gateway ?? null);
+			const active = kept?.parent === parent;
+			const continuing = kept?.parent !== undefined && (kept.chat.working || kept.chat.peek() !== undefined);
+			const currentPin = () => desk.pin.get(launch.thing)?.();
+			const pin = active ? kept?.executor?.pin : launch.bridge === "on" ? currentPin() : undefined;
 			const catalog = active ? kept!.catalog : await executorCatalog(binding, pin);
-			const executor =
-				catalog && pin
-					? kept?.scope === scope && kept.executor?.pin === pin && kept.catalog === catalog && saved
-						? kept.executor
-						: new ExecutorReplies(pin)
-					: undefined;
-
+			const executor = active ? kept?.executor : catalog && pin ? new ExecutorReplies(pin, currentPin) : undefined;
 			if (
 				kept !== undefined &&
 				(kept.scope !== scope ||
 					kept.nativeYolo !== nativeYolo ||
+					kept.route !== route ||
 					kept.executor?.pin !== executor?.pin ||
 					kept.catalog !== catalog ||
 					Boolean(kept.bridge) !== (launch.bridge === "on") ||
-					(!saved && kept.chat.heard > 0 && !kept.chat.working && !kept.chat.peek()))
+					(!continuing && (!saved || saved.interruptedThrough !== undefined)))
 			) {
 				clearTimeout(kept.idle);
 				kept.bridge?.close();
@@ -284,7 +303,7 @@ function provider(
 					const env = await harness.env(at, desk.context);
 					const starter = desk.starter();
 					if (env === undefined || starter === undefined) throw new Error("This session's machine isn't there.");
-					const program = await localProgram(profile);
+					const program = await localProgram(profile, launch.gateway ? { claude: launch.gateway } : {});
 					const command = nativeYolo
 						? { ...program, args: [...program.args, "--dangerously-skip-permissions"] }
 						: program;
@@ -305,14 +324,19 @@ function provider(
 					interruptedThrough: saved?.interruptedThrough,
 				});
 				chat.heard = saved?.heard ?? 0;
-				kept = { chat, scope, bridge, nativeYolo, executor, catalog, idle: undefined };
+				kept = { chat, scope, bridge, nativeYolo, route, executor, catalog, idle: undefined };
 				chats.set(key, kept);
 			}
 			const { chat } = kept;
-			if (kept.bridge && kept.parent !== parent) {
+			const linkOf = (id: string) => (executor ? hash("sha256", JSON.stringify([id, pin, catalog])) : "");
+			if (kept.parent !== parent) {
+				const previous = request.state.executor;
+				if (continuing && executor && previous?.identity === linkOf(`${scope}/${chat.session}`)) {
+					executor.restore(previous.pending, (items) => checkpoint.save(previous.identity, items));
+				}
 				kept.parent = parent;
-				kept.executor?.beginTurn();
-				kept.release = kept.bridge.activate({ ...binding, executor: kept.executor });
+				kept.executor = executor;
+				if (kept.bridge) kept.release = kept.bridge.activate({ ...binding, executor });
 			}
 			clearTimeout(kept.idle);
 			{
@@ -335,6 +359,11 @@ function provider(
 			return {
 				chat,
 				name: scope,
+				dispatch: async (id, through) => {
+					const link = linkOf(id);
+					const pending = await checkpoint.dispatch(id, through, link);
+					executor?.restore(pending, (items) => checkpoint.save(link, items));
+				},
 				choice: {
 					model: model.id,
 					effort: model.thinkingLevelMap?.[options?.reasoning ?? "off"] ?? undefined,

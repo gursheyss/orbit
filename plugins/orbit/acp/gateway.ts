@@ -47,21 +47,26 @@ function object(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Merge only into the isolated local Claude child environment. Never log or persist this result. */
-export async function claudeGatewayEnv(): Promise<Record<string, string>> {
+export async function defaultSettings() {
 	let config: unknown;
 	try {
-		config = JSON.parse(await readFile(join(homedir(), ".config", "pi", "orbit.json"), "utf8"));
+		config = JSON.parse(
+			await readFile(join(homedir(), ".config", "pi", "server", "default", "gursh.orbit.json"), "utf8"),
+		);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-		// JSON parser errors may contain the original text.
-		throw new Error("Could not read ~/.config/pi/orbit.json as JSON.");
+		throw new Error("Could not read gursh.orbit.json as JSON.");
 	}
-	if (!object(config)) throw new Error("Expected a JSON object in ~/.config/pi/orbit.json.");
+	if (!object(config)) throw new Error("Expected a JSON object in gursh.orbit.json.");
+	return config;
+}
+
+export async function claudeGatewayEnv(native?: Record<string, unknown>): Promise<Record<string, string>> {
+	const config = native ?? (await defaultSettings());
 	if (!Object.hasOwn(config, "claude")) return {};
 	const { claude } = config;
 	if (!object(claude) || Object.keys(claude).some((key) => key !== "baseUrl" && key !== "tokenEnv")) {
-		throw new Error("Expected claude: { baseUrl, tokenEnv } in ~/.config/pi/orbit.json.");
+		throw new Error("Expected claude: { baseUrl, tokenEnv } in gursh.orbit.json.");
 	}
 	const baseUrl = gatewayBaseUrl(claude.baseUrl, "messages");
 	const token = process.env[gatewayTokenEnv(claude.tokenEnv)];

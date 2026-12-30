@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const send = (packet: object) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...packet })}\n`);
 const profile = process.argv[2];
@@ -60,6 +61,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 		let text = `${profile}: `;
 		try {
 			const question = String(params.prompt.at(-1).text);
+			if (question === "Crash after dispatch" || question === "Hold after dispatch") {
+				appendFileSync(process.argv[3], question + "\n");
+				if (question.startsWith("Crash")) process.exit(7);
+				await new Promise((resolve) => setTimeout(resolve, 25000));
+			}
 			if (question.includes("Title fixture") || question.includes("Child fixture")) {
 				const title = question.includes("Child fixture")
 					? "Unrelated subagent title"
@@ -153,7 +159,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 						throw new Error("child mismatch: " + JSON.stringify(outcome));
 					text += " / subagent";
 				}
-				if (question === "Return a picture.") {
+				if (question === "Return a picture." || question === "Executor pause") {
 					send({
 						method: "session/update",
 						params: {

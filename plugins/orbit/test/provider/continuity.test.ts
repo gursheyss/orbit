@@ -10,7 +10,8 @@ import {
 	type EntryRecord,
 	type HookApi,
 } from "@earendil-works/pi-roam/v1/worker";
-import { previous, restore, scopeOf } from "../../provider/continuity.ts";
+import { progress } from "../../provider/checkpoints.ts";
+import { restore, scopeOf } from "../../provider/continuity.ts";
 import { ACP_API } from "../../provider/contract.ts";
 
 const parent = conversationId(ids.conversation("1"));
@@ -44,7 +45,7 @@ function answer(id: string): EntryRecord {
 	};
 }
 const lookup = (conversation: typeof parent, entries: HookApi["entries"]) =>
-	previous({ conversationId: conversation, entries }, "agy", BACKGROUND_CONTEXT);
+	progress({ conversationId: conversation, entries }, "agy", undefined, BACKGROUND_CONTEXT).then((s) => s.receipt);
 
 it("isolates forks, provider identities, providers and working directories", () => {
 	const saved = { id: `${main}/saved`, at: 42 };
@@ -78,4 +79,60 @@ it("looks behind a compaction using the native history cursor", async () => {
 			: { items: [{ conversationId: parent, id: ids.entry(2), kind: CompactionEntry.kind }], next: { page: 2 } },
 	);
 	assert.equal(restore(found, main, "agy")?.session, "saved");
+});
+
+it("limits recovery to new entries and keeps a pre-dispatch intent when no answer landed", async () => {
+	const cursor = ids.entry(50),
+		id = `${main}/saved`,
+		receipt = { id, at: 99, interrupted: true as const };
+	const prior = { cursor, receipt, executor: { identity: "abc", pending: [] } };
+	const state = await progress(
+		{
+			conversationId: parent,
+			entries: async (q) => {
+				assert.equal(q.minEntryId, cursor);
+				return {
+					items: [
+						{ id: ids.entry(51), conversationId: parent, kind: CompactionEntry.kind },
+						{ ...answer(id), id: cursor },
+					],
+				};
+			},
+		},
+		"agy",
+		prior,
+		BACKGROUND_CONTEXT,
+	);
+	assert.deepEqual(state, { ...prior, cursor: ids.entry(51) });
+	const next = await progress(
+		{ conversationId: parent, entries: async () => ({ items: [{ ...answer(id), id: ids.entry(52) }] }) },
+		"agy",
+		state,
+		BACKGROUND_CONTEXT,
+	);
+	assert.deepEqual(next.receipt, { id, at: 99 });
+	const reset = await progress(
+		{
+			conversationId: parent,
+			entries: async () => ({ items: [{ id: ids.entry(53), conversationId: parent, kind: ResetEntry.kind }] }),
+		},
+		"agy",
+		next,
+		BACKGROUND_CONTEXT,
+	);
+	assert.deepEqual(reset, { cursor: ids.entry(53) });
+});
+
+it("an intermediate tool step is not proof the original external prompt completed", async () => {
+	const id = `${main}/saved`;
+	const entry = answer(id);
+	const found = await lookup(parent, async () => ({
+		items: [
+			{
+				...entry,
+				model: entry.model?.map((m) => (m.role === "assistant" ? { ...m, stopReason: "toolUse" as const } : m)),
+			},
+		],
+	}));
+	assert.deepEqual(found, { id, at: 42, interrupted: true });
 });

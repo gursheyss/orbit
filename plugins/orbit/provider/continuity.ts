@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Context } from "@earendil-works/pi-roam/v1";
-import { AssistantEntry, ResetEntry, type Cursor, type HookApi, type Message } from "@earendil-works/pi-roam/v1/worker";
+import type { Message } from "@earendil-works/pi-roam/v1/worker";
 
 export type Receipt = { id: string; at: number; interrupted?: true };
 export function scopeOf(provider: string, conversation: string, identity: string | undefined, folder: string) {
@@ -22,27 +21,8 @@ export function receiptOf(messages: readonly Message[], provider: string) {
 	);
 	if (last?.role !== "assistant" || !last.responseId) return undefined;
 	const receipt: Receipt = { id: last.responseId, at: last.timestamp };
-	if (last.stopReason === "aborted" || last.stopReason === "error") receipt.interrupted = true;
+	if (last.stopReason !== "stop") receipt.interrupted = true;
 	return receipt;
-}
-
-export async function previous(
-	api: Pick<HookApi, "entries" | "conversationId">,
-	provider: string,
-	ctx: Context,
-): Promise<Receipt | undefined> {
-	let cursor: Cursor | undefined;
-	do {
-		const page = await api.entries({ order: "descending" }, 64, cursor, ctx);
-		for (const entry of page.items) {
-			if (entry.conversationId !== api.conversationId || entry.kind === ResetEntry.kind) return undefined;
-			if (entry.kind !== AssistantEntry.kind) continue;
-			const found = receiptOf(entry.model ?? [], provider);
-			if (found) return found;
-		}
-		cursor = page.next;
-	} while (cursor);
-	return undefined;
 }
 
 export function restore(receipt: Receipt | undefined, scope: string, provider: string) {
