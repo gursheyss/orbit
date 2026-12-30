@@ -3,5 +3,5 @@
 	"useTabs": true,
 	"tabWidth": 3,
 	"printWidth": 120,
-	"ignorePatterns": ["package-lock.json"]
+	"ignorePatterns": ["package-lock.json", "plugins/orbit/package.json", "plugins/orbit/package-lock.json"]
 }

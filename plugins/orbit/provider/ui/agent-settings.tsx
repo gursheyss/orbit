@@ -1,0 +1,207 @@
+import { SegmentedControl } from "@earendil-works/elanor-react";
+import type { InputOf, WorkspaceId } from "@earendil-works/pi-roam/v1";
+import {
+	ActionRow,
+	ErrorLine,
+	homePath,
+	type MakeProps,
+	PickRow,
+	RowList,
+	RowNote,
+	type ThingSettingsProps,
+	useAction,
+	useHeldEach,
+	useMakeState,
+	useMessages,
+	useThings,
+	ValueRow,
+} from "@earendil-works/pi-roam/v1/web";
+import { CodingApp } from "@earendil-works/pi-roam/v1/coding";
+import { ModelsRefreshedRow, ModelsRow } from "@earendil-works/pi-roam/v1/web/providers";
+import { useMemo, useState } from "react";
+import { type CodingAgentId, CodingAgentKind } from "../contract.ts";
+import { AGENT_NAMES, AGENT_TITLES, COMMANDS } from "../../acp/agents.ts";
+import type { AgentName } from "../../acp/types.ts";
+import { messages } from "../../i18n/messages.ts";
+import { useModeName } from "./mode-picker.tsx";
+
+const AGENT = ["agent"] as const;
+const NONE: readonly AgentName[] = [];
+
+export type AddedAgent = { readonly thing: CodingAgentId; readonly agent: AgentName };
+
+export function useAdded(workspace: WorkspaceId): readonly AddedAgent[] | undefined {
+	const list = useThings(workspace, { kind: CodingAgentKind });
+	const rows = list.kind === "ready" ? list.rows : undefined;
+	const params = useMemo(() => (rows ?? []).map(({ thing }) => ({ workspace, thing })), [rows, workspace]);
+	const holds = useHeldEach(CodingAgentKind.contract, params, AGENT);
+	return useMemo(() => {
+		if (rows === undefined || holds.some(({ kind }) => kind === "loading")) return undefined;
+		return holds.flatMap((hold, at) => {
+			const row = rows[at];
+			if (hold.kind !== "ready" || row === undefined) return [];
+			return [{ thing: row.thing as unknown as CodingAgentId, agent: hold.held.data.agent }];
+		});
+	}, [holds, rows]);
+}
+
+export function AgentMake({ workspace, onState, blocked, prefill }: MakeProps<InputOf<typeof CodingAgentKind>>) {
+	const { t } = useMessages(messages);
+	const there = useAdded(workspace);
+	const loaded = there !== undefined;
+	const added = useMemo(() => there?.map((one) => one.agent) ?? NONE, [there]);
+	const [picked, setPicked] = useState<(typeof AGENT_NAMES)[number] | undefined>(prefill?.agent);
+	const agent = picked ?? AGENT_NAMES.find((name) => !added.includes(name)) ?? "claude";
+	const again = added.filter((name) => name === agent).length;
+	const title = AGENT_TITLES[agent];
+	const name = again === 0 ? title : `${title} ${again + 1}`;
+	useMakeState(onState, () => (loaded ? { kind: "ready", name, input: { agent } } : { kind: "waiting" }), [
+		loaded,
+		agent,
+		name,
+	]);
+	return (
+		<div inert={blocked}>
+			<RowNote>{t("makeIntro")}</RowNote>
+			<RowNote>
+				For your personal, trusted workspace only. The agent can message other Pi sessions and start subagents
+				within your permissions. You can disable this bridge in the provider settings.
+			</RowNote>
+			{agent === "antigravity" && (
+				<RowNote>
+					Both local profiles are checked. New conversations alternate; existing conversations keep their account.
+					Sign in via agy and roam-agy-2.
+				</RowNote>
+			)}
+			<RowList>
+				<ValueRow
+					control={
+						<SegmentedControl.Root
+							aria-label={t("agent")}
+							onValueChange={([next]) => {
+								const one = AGENT_NAMES.find((known) => known === next);
+								if (one !== undefined) setPicked(one);
+							}}
+							value={[agent]}
+						>
+							{AGENT_NAMES.map((one) => (
+								<SegmentedControl.Item key={one} value={one}>
+									{one === "antigravity" ? "Antigravity" : "Claude Code"}
+									{added.includes(one) ? " ✓" : ""}
+								</SegmentedControl.Item>
+							))}
+						</SegmentedControl.Root>
+					}
+					label={t("agent")}
+				/>
+			</RowList>
+			<RowNote>
+				<output data-acp-make={blocked ? "working" : again > 0 ? "again" : "new"}>
+					{blocked ? t("adding", title) : again > 0 ? t("addedAlready", title) : t("needs", COMMANDS[agent])}
+				</output>
+			</RowNote>
+		</div>
+	);
+}
+
+const START = homePath([], CodingApp);
+
+export const AGENT_SETTINGS_READ = [
+	"agent",
+	"mode",
+	"modes",
+	"models",
+	"modelsRefreshedAt",
+	"balance",
+	"bridge",
+	"profiles",
+] as const;
+
+export function AgentSettings({
+	held,
+	readOnly,
+}: ThingSettingsProps<typeof CodingAgentKind, typeof AGENT_SETTINGS_READ>) {
+	const { t } = useMessages(messages);
+	const action = useAction(held);
+	const { agent, mode, modes, models, modelsRefreshedAt, balance, bridge, profiles } = held.data;
+	const nameOf = useModeName();
+	const configure = readOnly ? undefined : held.can.configure;
+	const manage = readOnly ? undefined : held.can.manage;
+	return (
+		<>
+			<RowNote>
+				<span data-acp-ready="">{t("readyToUse", AGENT_TITLES[agent])}</span>
+			</RowNote>
+			<RowList>
+				<ActionRow href={START} label={t("startChat")} />
+				{agent === "antigravity" && (
+					<PickRow
+						label="New conversations"
+						presentation="dropdown"
+						value={balance}
+						options={[
+							{ value: "auto", label: "Balanced" },
+							{ value: "first", label: "Profile 1" },
+							{ value: "second", label: "Profile 2" },
+						]}
+						onPick={
+							!configure || action.pending
+								? undefined
+								: (next) =>
+										action.run((ctx) =>
+											configure.setBalance(
+												{ balance: next === "first" || next === "second" ? next : "auto" },
+												ctx,
+											),
+										)
+						}
+					/>
+				)}
+				<PickRow
+					label="Pi messaging & tools"
+					presentation="dropdown"
+					value={bridge}
+					options={[
+						{ value: "on", label: "On" },
+						{ value: "off", label: "Off" },
+					]}
+					onPick={
+						!configure || action.pending
+							? undefined
+							: (next) => action.run((ctx) => configure.setBridge({ bridge: next === "on" ? "on" : "off" }, ctx))
+					}
+				/>
+				{modes.length === 0 ? null : (
+					<PickRow
+						label={t("mode")}
+						onPick={
+							configure === undefined || action.pending
+								? undefined
+								: (next) => action.run((ctx) => configure.setMode({ mode: next }, ctx))
+						}
+						options={modes.map((one) => ({ value: one.value, label: nameOf(one) }))}
+						presentation="dropdown"
+						value={mode}
+					/>
+				)}
+				<ModelsRow models={models.rows} providerName={AGENT_TITLES[agent]} />
+				<ModelsRefreshedRow
+					refreshedAt={modelsRefreshedAt}
+					{...(manage === undefined
+						? {}
+						: {
+								refresh: {
+									run: () => void action.run((ctx) => manage.refreshModels({}, ctx)),
+									pending: action.pending,
+								},
+							})}
+				/>
+			</RowList>
+			<RowNote>
+				{profiles.join(" · ")} at last refresh. Changes take effect on your next turn.{" "}
+				{agent === "antigravity" && "Routing applies to new conversations only."}
+			</RowNote>
+			<ErrorLine text={action.error} />
+		</>
+	);
+}

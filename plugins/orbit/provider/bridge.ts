@@ -1,0 +1,228 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { JsonObject } from "@earendil-works/pi-roam/v1/worker";
+import { type Binding, callTool, listTools } from "./bridge-tools.ts";
+
+export type Bridge = {
+	readonly server: { type: "http"; name: string; url: string; headers: { name: string; value: string }[] };
+	activate(binding: Binding): () => void;
+	close(): void;
+};
+
+const HOST = "127.0.0.1";
+const REQUEST_BYTES = 64 * 1024;
+const RESPONSE_BYTES = 256 * 1024;
+const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const NAME = "orbit";
+type Id = number | string;
+type Turn = {
+	binding: Binding;
+	requests: Map<Id, AbortController>;
+	deactivate(): void;
+};
+
+function object(value: unknown): value is JsonObject {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validId(id: unknown): id is Id {
+	return typeof id === "string" ? id.length <= 256 : Number.isSafeInteger(id);
+}
+
+// JSON.parse also accepts numbers that overflow to Infinity. Keep nested wire input small
+// enough for the native schema validator and for copying into the task's durable record.
+function safe(value: unknown, depth = 0): boolean {
+	if (depth > 32) return false;
+	if (typeof value === "number") return Number.isFinite(value);
+	if (typeof value !== "object" || value === null) return true;
+	return Object.entries(value).every(([key, member]) => key !== "__proto__" && safe(member, depth + 1));
+}
+
+function failure(id: Id | null, code: number, message: string) {
+	return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
+function json(
+	res: ServerResponse,
+	message: { id: Id | null; jsonrpc: string; result?: unknown; error?: object },
+	status = 200,
+): void {
+	let body = JSON.stringify(message);
+	if (Buffer.byteLength(body) > RESPONSE_BYTES) {
+		body = JSON.stringify(failure(message.id, -32001, "Response too large. The call may have completed."));
+	}
+	res.writeHead(status, { "Content-Type": "application/json" }).end(body);
+}
+
+async function rpc(turn: Turn, data: unknown, res: ServerResponse): Promise<void> {
+	if (!object(data) || data.jsonrpc !== "2.0" || typeof data.method !== "string" || !safe(data)) {
+		return json(res, failure(null, -32600, "Invalid request"), 400);
+	}
+	const { method, id, params = {} } = data;
+	if (id === undefined) {
+		// A notification cannot invoke a tool, even if the method and arguments are valid.
+		if (method === "notifications/cancelled" && object(params) && validId(params.requestId)) {
+			turn.requests.get(params.requestId)?.abort();
+		}
+		res.writeHead(202).end();
+		return;
+	}
+	if (!validId(id) || turn.requests.has(id)) return json(res, failure(null, -32600, "Invalid request id"), 400);
+	const invalid = () => json(res, failure(id, -32602, "Invalid parameters or unavailable tool"));
+	if (!object(params)) return invalid();
+	if (turn.requests.size >= 8) return json(res, failure(id, -32000, "Bridge busy"), 429);
+
+	const controller = new AbortController();
+	const cancel = () => controller.abort();
+	res.once("close", cancel);
+	turn.requests.set(id, controller);
+	const signal = AbortSignal.any([turn.binding.signal, controller.signal, AbortSignal.timeout(10 * 60_000)]);
+	const binding = { ...turn.binding, signal };
+	try {
+		let result: unknown;
+		switch (method) {
+			case "initialize": {
+				const version = params.protocolVersion;
+				if (typeof version !== "string") return invalid();
+				result = {
+					protocolVersion: VERSIONS.includes(version) ? version : VERSIONS[0],
+					capabilities: { tools: {} },
+					serverInfo: { name: NAME, version: "1" },
+				};
+				break;
+			}
+			case "ping":
+				result = {};
+				break;
+			case "tools/list":
+				result = { tools: await listTools(binding) };
+				break;
+			case "tools/call": {
+				const { name, arguments: args = {} } = params;
+				if (typeof name !== "string" || !object(args)) return invalid();
+				result = await callTool(binding, name, args);
+				if (!result) return invalid();
+				break;
+			}
+			default:
+				return json(res, failure(id, -32601, "Method not found"));
+		}
+		signal.throwIfAborted();
+		json(res, { jsonrpc: "2.0", id, result });
+	} catch {
+		if (res.destroyed) return;
+		json(res, signal.aborted ? failure(id, -32800, "Cancelled") : failure(id, -32603, "Pi tool failure"));
+	} finally {
+		res.off("close", cancel);
+		turn.requests.delete(id);
+	}
+}
+
+/** One streamable HTTP endpoint for one local ACP chat. No browser clients, redirects, SSE or shared port. */
+export async function createBridge(): Promise<Bridge> {
+	const authorization = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
+	let authority: string;
+	let active: Turn | undefined;
+	let pinned: Pick<Binding, "durable" | "conversation"> | undefined;
+	let closed = false;
+
+	async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		res.setHeader("Cache-Control", "no-store");
+		const reject = (status: number) => {
+			res.writeHead(status, { Connection: "close" }).end();
+		};
+		const headers = req.headersDistinct;
+		if (req.socket.remoteAddress !== HOST || headers.origin) return reject(403);
+		if (headers.host?.length !== 1 || headers.host[0] !== authority) return reject(403);
+		const sent = Buffer.from(headers.authorization?.length === 1 ? headers.authorization[0] : "");
+		if (sent.length !== authorization.length || !timingSafeEqual(sent, authorization)) return reject(401);
+		if (req.url !== "/mcp") return reject(404);
+		if (req.method !== "POST") {
+			res.setHeader("Allow", "POST");
+			return reject(405);
+		}
+		const turn = active;
+		if (!turn) return reject(403);
+		const version = req.headers["mcp-protocol-version"];
+		if (version !== undefined && (typeof version !== "string" || !VERSIONS.includes(version))) return reject(400);
+		const types = headers["content-type"];
+		if (types?.length !== 1 || !/^application\/json(?:\s*;|$)/i.test(types[0]) || headers["content-encoding"]) {
+			return reject(415);
+		}
+		if (Number(req.headers["content-length"]) > REQUEST_BYTES) return reject(413);
+		const chunks: Buffer[] = [];
+		let size = 0;
+		for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+			size += chunk.length;
+			if (size > REQUEST_BYTES) return reject(413);
+			chunks.push(chunk);
+		}
+		// Never finish a request made under one generation under a later binding.
+		if (active !== turn || turn.binding.signal.aborted || res.destroyed) return reject(403);
+		let data: unknown;
+		try {
+			data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+		} catch {
+			return json(res, failure(null, -32700, "Parse error"), 400);
+		}
+		await rpc(turn, data, res);
+	}
+
+	const server = createServer(
+		{ maxHeaderSize: 8192, headersTimeout: 5_000, requestTimeout: 15_000, connectionsCheckingInterval: 1_000 },
+		(req, res) => {
+			void handle(req, res).catch(() => res.destroy());
+		},
+	);
+	server.maxConnections = 24;
+	server.listen(0, HOST);
+	await once(server, "listening");
+	server.unref();
+	const address = server.address();
+	if (!address || typeof address === "string") {
+		server.close();
+		throw new Error("No loopback address for Orbit.");
+	}
+	authority = `${HOST}:${address.port}`;
+
+	return {
+		server: {
+			type: "http",
+			name: NAME,
+			url: `http://${authority}/mcp`,
+			headers: [{ name: "Authorization", value: authorization.toString() }],
+		},
+		activate(binding) {
+			if (closed) throw new Error("The Orbit bridge is closed.");
+			active?.deactivate();
+			if (pinned && (pinned.durable !== binding.durable || pinned.conversation !== binding.conversation)) {
+				throw new Error("An Orbit bridge cannot change conversations.");
+			}
+			pinned ??= { durable: binding.durable, conversation: binding.conversation };
+			const controller = new AbortController();
+			const turn: Turn = {
+				binding: { ...binding, signal: controller.signal },
+				requests: new Map(),
+				deactivate() {
+					if (active !== turn) return;
+					active = undefined;
+					binding.signal.removeEventListener("abort", turn.deactivate);
+					controller.abort();
+				},
+			};
+			active = turn;
+			binding.signal.addEventListener("abort", turn.deactivate, { once: true });
+			if (binding.signal.aborted) turn.deactivate();
+			return turn.deactivate;
+		},
+		close() {
+			if (closed) return;
+			closed = true;
+			pinned = undefined;
+			active?.deactivate();
+			server.close();
+			server.closeAllConnections();
+		},
+	};
+}

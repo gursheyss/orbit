@@ -1,0 +1,34 @@
+{
+	"name": "@gursh/orbit",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Use Claude Code and two independent Antigravity profiles in Pi chat, with native tools and session-scoped Pi messaging.",
+	"keywords": [
+		"acp",
+		"pi",
+		"pi-roam",
+		"pi-roam-plugin"
+	],
+	"license": "MIT",
+	"type": "module",
+	"exports": {
+		"./contract": "./contract.ts"
+	},
+	"scripts": {
+		"check": "tsc -p .",
+		"test": "node --disable-warning=ExperimentalWarning --import @earendil-works/pi-roam/v1/testing/register --test --test-timeout=60000 test/acp/*.test.ts test/provider/*.test.ts"
+	},
+	"dependencies": {
+		"@agentclientprotocol/sdk": "2.15.0",
+		"zod": "4.6.7"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-roam": "^1.12.0"
+	},
+	"engines": {
+		"node": ">=26.15.1"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-roam": "1.12.0"
+	}
+}

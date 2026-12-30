@@ -1,0 +1,11 @@
+.chatMode.chatMode {
+	order: 1;
+	flex: 0 1 auto;
+	min-inline-size: 0;
+	font: var(--semantic-typography-ui-secondary);
+	letter-spacing: var(--semantic-typography-ui-secondary-letter-spacing);
+}
+
+[data-composer-footer]:has(> * > .chatMode) > :has([data-composer-figures]) {
+	order: 2;
+}

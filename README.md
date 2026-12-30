@@ -1,50 +1,24 @@
-# pi-roam-plugins
+# Orbit for Pi Roam
 
-Plugins for [Pi Roam](https://pi.dev/roam).
+A local Pi Roam 1.12 plugin for two separately signed-in Antigravity CLI profiles and Claude Code. Based on the MIT-licensed `geminixiang/pi-roam-plugins` ACP plugin at `79cc40a` plus local two-profile changes. Separate plugin ID, contracts, provider names, tools and storage; no Pi core changes. The original license is retained. The bridge and assignment logic are new. No dependency on a fork of Pi.
 
-| Plugin                                               | What it does                                                                                                                             |
-| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| [Mochi](plugins/pi-roam-mochi)                       | A soft, round theme, in light and dark                                                                                                   |
-| [Companion](plugins/pi-roam-companion)               | Optional personal mascots and live status on session rows                                                                                |
-| [ACP agents](plugins/pi-roam-acp)                    | Claude Code, Codex and Antigravity in Pi's own chat                                                                                      |
-| [Connectors](plugins/pi-roam-connectors)             | Notion, Linear, Sentry and more, from cards                                                                                              |
-| [Inbox](plugins/pi-roam-inbox)                       | GitHub, mail, chats and your notes in one list. Early, and needs [mgrd](https://github.com/geminixiang/pi-stuff/tree/main/packages/mgrd) |
-| [Dictation](plugins/pi-roam-dictation)               | Speak into the message box: Taiwanese Mandarin mixed with English, on your own machine                                                   |
-| [IME Enter](plugins/pi-roam-ime)                     | The Enter that picks a word in an input method never sends the message                                                                   |
-| [Web Search](plugins/pi-roam-web-search)             | Native web search through CLIProxyAPI                                                                                                    |
-| [Background Tasks](plugins/pi-roam-background-tasks) | Run Bash in the background and wake the conversation on completion                                                                       |
-| [System Map](plugins/pi-roam-system-map)             | Trace services and inspect shared measurements with an agent                                                                             |
+- [Connection, permissions and rollback](plugins/orbit/README.md)
+- [Optional supported gateway routes and native Pi Responses provider](GATEWAY.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="plugins/pi-roam-mochi/docs/images/desktop-dark.png">
-  <img src="plugins/pi-roam-mochi/docs/images/desktop-light.png" alt="Pi Roam with the Mochi theme: a chat and a files pane as cards beside the sidebar">
-</picture>
+## Local development
 
-## Install
+Use Node 26.15.1 or later. `npm ci --ignore-scripts`, then `npm run setup` installs the nested plugin dependencies. `sh scripts/verify.sh` runs TypeScript, Pi's plugin checker, unit and mock gateway tests, and a temporary Pi server with simulated ACP agents, real workers and cross-chat messaging. It never submits requests to live model services. The desktop Mac's bundled runtime is used when the shell's Node is too old.
 
-For the complete bundle, use Pi Roam 1.12 or newer. On the Plugins page, choose **Add plugin** and enter `git:github.com/geminixiang/pi-roam-plugins`, or run:
+Install the absolute `plugins/orbit` folder from Pi's Plugins page; use Apply after editing a local install. Global Settings → New here → Orbit ACP is the sign-in boundary. New providers require a person. Keep the old ones until you verify the new ones.
 
-```sh
-pi-roam plugin install git:github.com/geminixiang/pi-roam-plugins
-```
+With a local Chromium install, set `CHROMIUM_BIN` to the browser executable and run `ORBIT_BROWSER=1 sh scripts/verify.sh`. It also opens the temporary Pi in a clean browser, verifies the image viewer and mode picker, then closes the browser and server. The simulated harness exercises both profile assignments, inter-session messaging, a Pi subagent, switching to Claude and back, and changing bridge settings across resume. `npm run check` and `npm test` run the non-browser checks under Node 26.
 
-This adds every plugin above. Turn off the ones you don't want on the Plugins page.
+## Optional diagnostics (not part of the offline suite)
 
-## Develop
+- `node scripts/capabilities.ts`: ask each CLI for ACP capabilities only.
+- `node scripts/doctor.ts [--counts]`: start empty sessions for the enabled profiles and Claude, list model counts, and check MCP startup. With `--counts`, print the allocation counts on this Mac, not remaining plan usage. No inference prompt is sent. Claude can defer MCP discovery until a prompt. First launch may install the pinned Claude ACP adapter.
+- `node scripts/claude-loopback.ts`: run the installed Claude Code and adapter with a temporary home and a mock Messages endpoint on loopback. Sends a synthetic PNG, asks the real harness to call a mock MCP tool and verifies the tool result reaches the gateway and the reply streams back. No account is used for inference.
 
-Needs Node 26.15.1 or newer. The development and test baseline is Pi Roam 1.12.0. Use TypeScript with ES modules for source, scripts and test fixtures. Run scripts directly with Node, for example `node scripts/sync-activity.ts --check`.
+- `node --import @earendil-works/pi-roam/v1/testing/register scripts/stage.ts`: create both providers on a temporary Pi, check settings, close it. Optional trailing arguments are absolute paths to other trusted plugin folders to test alongside Orbit. This probes the installed CLIs without submitting a prompt.
 
-```sh
-npm install --ignore-scripts
-git config core.hooksPath .githooks
-npm run format
-npm run check
-npm test
-pi-roam plugin install "$PWD"
-```
-
-After an edit, press **Apply** on the Plugins page. For package.json changes, run `npm install --ignore-scripts` first, then apply and restart Pi. Each plugin lives in its own folder under `plugins/`.
-
-## License
-
-[MIT](LICENSE)
+By default both Antigravity profiles must be available. For one profile use `{"antigravity":{"enabled":["first"],"routing":"auto"}}` in `~/.config/pi/orbit.json` (merge with any existing config). `routing` is the initial preference for new providers; the picker setting takes precedence thereafter. `enabled` restricts **new assignments** and catalog probes; existing pins never move. Keep both enabled if you use both. The gateway is opt-in; there is no remote endpoint or credential in the repository.

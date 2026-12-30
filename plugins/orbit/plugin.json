@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "gursh.orbit",
+	"version": "0.1.0",
+	"title": "Orbit",
+	"description": "Use Claude Code and two independent Antigravity profiles in Pi chat, with native tools and session-scoped Pi messaging.",
+	"icon": "smart_toy",
+	"requires": ["pi.environments", "pi.harness", "pi.providers", "pi.transcript", "pi.sessions"]
+}
