@@ -50,6 +50,15 @@ for await (const line of createInterface({ input: process.stdin })) {
 		let text = `${profile}: `;
 		try {
 			const question = String(params.prompt.at(-1).text);
+			if (question.includes("Title fixture") || question.includes("Child fixture")) {
+				const title = question.includes("Child fixture")
+					? "Unrelated subagent title"
+					: "Understanding maple leaves";
+				send({
+					method: "session/update",
+					params: { sessionId: params.sessionId, update: { sessionUpdate: "session_info_update", title } },
+				});
+			}
 			if (!connection) throw new Error(restored ? "disabled (restored)" : "disabled");
 			const { tools } = await rpc("tools/list");
 			const tool = "pi__agent_to_agent__messages__list";

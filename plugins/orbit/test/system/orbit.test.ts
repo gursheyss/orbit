@@ -8,6 +8,7 @@ import {
 	idOf,
 	sessionOf,
 	ThingsList,
+	Workspace,
 	until,
 	uuidv7,
 	withTicks,
@@ -20,7 +21,7 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { CodingAgentKind } from "../../contract.ts";
 
 it(
-	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents, images and YOLO on/off",
+	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents, titles, images and YOLO on/off",
 	{ timeout: 90_000 },
 	async (t) => {
 		const plugin = fileURLToPath(new URL("../../", import.meta.url));
@@ -85,6 +86,18 @@ it(
 				{ workspace, by, name: "Orbit Claude", input: { agent: "claude" } },
 				ctx,
 			);
+			const named = await makeWorkspace(
+				things,
+				SessionWorkspace,
+				{
+					workspace,
+					by,
+					name: "Session",
+					input: { model: { ...model, provider: other }, nameFromFirstMessage: true },
+				},
+				ctx,
+			);
+			chats.push(sessionOf(named.workspace));
 			return { sessions: chats, workspace, thing, other, root };
 		}, context);
 		const connection = await server.client(me, context);
@@ -124,12 +137,23 @@ it(
 				);
 				const entry = (view as ConversationView).entries.filter((e) => e.kind === "pi.assistant").at(-1);
 				const actual = JSON.stringify(entry?.model);
-				const profile = change === "claude" ? "claude" : index === 1 ? "antigravity2" : "antigravity";
+				const profile =
+					change === "claude" || index === 2 ? "claude" : index === 1 ? "antigravity2" : "antigravity";
 				const expected = suffix === "off" ? "Error: disabled (restored)" : `messaging ready${suffix}`;
 				assert.ok(actual?.includes(`${profile}: ${expected}`), actual?.slice(0, 900));
 			}, context);
 		}
-		await check(0, 1);
+		async function expectTitle(index: number, name: string) {
+			await connection.root(async (ctx) => {
+				const here = await ctx.get(Workspace, { workspace: sessions[index] });
+				await until(here.info, (v) => v.name === name, within(`title: ${name}`, ctx));
+			}, context);
+		}
+		await check(2, 1, "qwerty");
+		await expectTitle(2, "qwerty");
+		await check(2, 2, "Title fixture");
+		await expectTitle(2, "Understanding maple leaves");
+		await check(0, 1, "Title fixture");
 		await check(1, 1);
 		await check(0, 2, "Contact the other chat.", " / sent");
 		await check(1, 2, null, " / received");
@@ -193,6 +217,8 @@ it(
 		await writeFile(config, "{broken");
 		await permission("default");
 		await check(0, 13, "Check permission flag.", " / normal / resumed");
+		await expectTitle(0, "One");
+		await expectTitle(2, "Understanding maple leaves");
 		await rm(config);
 		assert.deepEqual(server.errors, []);
 	},

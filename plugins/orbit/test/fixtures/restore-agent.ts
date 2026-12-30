@@ -11,6 +11,12 @@ function message(sessionId: string, text: string) {
 		params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
 	});
 }
+function title(sessionId: string, text: string) {
+	say({
+		method: "session/update",
+		params: { sessionId, update: { sessionUpdate: "session_info_update", title: text } },
+	});
+}
 let resumed = false;
 createInterface({ input: process.stdin }).on("line", (line) => {
 	const { id, method, params }: { id: string | number; method: string; params: { sessionId: string } } =
@@ -22,13 +28,18 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		case "session/new":
 			return reply({ sessionId: "fresh" });
 		case "session/resume":
+			title(params.sessionId, "Failed resume");
 			resumed = true;
 			return say({ id, error: { code: -32000, message: "missing session" } });
 		case "session/load":
 			if (mode === "both" && !resumed) process.exit(1);
+			title(params.sessionId, "Restored title");
+			title("unrelated", "Other session");
 			message(params.sessionId, "old");
 			return reply({});
 		case "session/prompt":
+			title("unrelated", "Not current");
+			title(params.sessionId, "Live title");
 			message(params.sessionId, `live:${params.sessionId}`);
 			return reply({ stopReason: "end_turn" });
 		default:

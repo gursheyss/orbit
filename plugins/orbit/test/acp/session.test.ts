@@ -12,23 +12,38 @@ function open(mode: string) {
 }
 
 it("keeps the provider cursor on load without exposing replay", async (t) => {
-	const chat = new AgentChat({ folder, resume: "saved", open: async () => open("load") });
+	const titles: string[] = [];
+	const chat = new AgentChat({
+		folder,
+		resume: "saved",
+		open: async () => open("load"),
+		title: (name) => titles.push(name),
+	});
 	t.after(() => chat.close());
 	chat.heard = 42;
 	assert.equal(await chat.start(), true);
 	assert.equal(chat.heard, 42);
+	assert.deepEqual(titles, ["Restored title"]);
 	chat.prompt([{ type: "text", text: "hello" }]);
 	assert.deepEqual(await chat.next(), { kind: "text", text: "live:saved" });
+	assert.deepEqual(titles, ["Restored title", "Live title"]);
 	assert.equal((await chat.next())?.kind, "end");
 });
 
 it("resets the provider cursor for a new session after failed resume", async (t) => {
-	const chat = new AgentChat({ folder, resume: "saved", open: async () => open("resume") });
+	const titles: string[] = [];
+	const chat = new AgentChat({
+		folder,
+		resume: "saved",
+		open: async () => open("resume"),
+		title: (name) => titles.push(name),
+	});
 	t.after(() => chat.close());
 	chat.heard = 42;
 	assert.equal(await chat.start(), false);
 	assert.equal(chat.heard, 0);
 	assert.equal(chat.session, "fresh");
+	assert.deepEqual(titles, []);
 });
 
 it("closes a late pipe without disturbing its replacement", async (t) => {

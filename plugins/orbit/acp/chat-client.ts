@@ -137,6 +137,7 @@ export class AgentChat {
 		readonly servers?: import("./session.ts").Servers | undefined;
 		readonly agent?: AgentName | undefined;
 		readonly activity?: () => void;
+		readonly title?: ((name: string) => void) | undefined;
 		readonly open: () => Promise<Pipe>;
 		readonly folder: string;
 		readonly resume?: string | undefined;

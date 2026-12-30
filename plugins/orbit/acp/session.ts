@@ -29,6 +29,7 @@ type Host = {
 	agent?: AgentName | undefined;
 	resume?: string | undefined;
 	onRestoreFailure: "fail" | "new";
+	title?: ((name: string) => void) | undefined;
 	update(update: SessionUpdate): void;
 	ask(request: RequestPermissionRequest): Promise<RequestPermissionResponse>;
 	ready(session: { id: string; restored: boolean; images: boolean; options: Option[] }): void;
@@ -97,10 +98,21 @@ export class AcpSession {
 			throw new Error("The session was closed.");
 		}
 		this.#pipe = pipe;
+		let pendingTitle: { id: string; name: string } | undefined;
 		const active = (id: string) => this.#pipe === pipe && this.#ready && this.#known === id;
 		const connection = client({ name: "pi-roam-acp" })
 			.onNotification(methods.client.session.update, ({ params }) => {
-				if (active(params.sessionId)) host.update(params.update);
+				const { sessionId, update } = params;
+				if (
+					update.sessionUpdate === "session_info_update" &&
+					typeof update.title === "string" &&
+					update.title.trim()
+				) {
+					if (active(sessionId)) host.title?.(update.title);
+					else if (this.#pipe === pipe && !this.#ready && sessionId === this.#known)
+						pendingTitle = { id: sessionId, name: update.title };
+				}
+				if (active(sessionId)) host.update(update);
 			})
 			.onRequest(methods.client.session.requestPermission, ({ params }) =>
 				active(params.sessionId)
@@ -125,6 +137,7 @@ export class AcpSession {
 			images: agentCapabilities?.promptCapabilities?.image === true,
 			options: optionsOf(session.configOptions),
 		});
+		if (session.restored && pendingTitle?.id === session.sessionId) host.title?.(pendingTitle.name);
 		return connection;
 	}
 }

@@ -55,6 +55,7 @@ import { createBridge } from "./bridge.ts";
 import { machinePipe } from "../acp/machine.ts";
 import { AgentChat, type Step } from "../acp/chat-client.ts";
 import type { AgentName } from "../acp/types.ts";
+import { titleWriter } from "./titles.ts";
 import { respond } from "./stream-response.ts";
 
 import { previous, receiptOf, restore, scopeOf, type Receipt } from "./continuity.ts";
@@ -71,6 +72,7 @@ type Desk = {
 		string,
 		{ parent: TaskId; provider: string; conversation: ConversationKey; receipt: Receipt | undefined }
 	>;
+	settings: () => SessionSettings | undefined | null;
 	harness: () => OpenHarness | undefined;
 	starter: () => MachineProcessStarter | undefined;
 };
@@ -90,6 +92,7 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 		context: BACKGROUND_CONTEXT,
 		session: "",
 		requests: new Map(),
+		settings: () => undefined,
 		harness: () => undefined,
 		starter: () => undefined,
 	};
@@ -110,6 +113,7 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 		part.onLive(async (ctx) => {
 			desk.session = runtime.value.session;
 			desk.context = withChordHost(runtime.value.host, ctx);
+			desk.settings = () => settings.value;
 			desk.harness = () => harness.value;
 			desk.starter = () => starter.value;
 			desk.activity = () => {
@@ -257,8 +261,11 @@ function provider(
 				};
 
 				const bridge = launch.bridge === "on" ? await createBridge() : undefined;
-				const chat = new AgentChat({
+				const chat: AgentChat = new AgentChat({
 					agent: profile,
+					title: titleWriter(harness, conversation, launch.thing, desk.context, () =>
+						chats.get(key)?.chat === chat ? desk.settings() : undefined,
+					),
 					servers: bridge ? [bridge.server] : [],
 					activity: () => desk.activity?.(),
 					open,
