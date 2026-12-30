@@ -92,17 +92,13 @@ it(
 		seed(legacy);
 		let server = await testServer({ plugins: [copy] }, context);
 		stop = () => server.close(context);
-		const assign = (
-			name: string,
-			balance: "auto" | "first" | "second" = "auto",
-			enabled: ("first" | "second")[] = ["first", "second"],
-		) =>
+		const assign = (name: string, balance: "auto" | "first" | "second" = "auto") =>
 			server.host.root(
-				async (ctx) => (await ctx.get(Routes, {})).assign({ scope: key(name), balance, enabled }, ctx),
+				async (ctx) => (await ctx.get(Routes, {})).assign({ scope: key(name), balance }, ctx),
 				context,
 			);
 		const counts = () => server.host.root(async (ctx) => (await ctx.get(Routes, {})).counts({}, ctx), context);
-		assert.equal(await assign("balanced", "second", []), "first");
+		assert.equal(await assign("balanced", "second"), "first");
 		assert.equal(await assign("pinned", "first"), "second");
 		assert.equal(await assign("one"), "second");
 		assert.equal(await assign("two", "first"), "first");
@@ -110,10 +106,18 @@ it(
 		const results = await Promise.all([...names, ...names].map((n) => assign(n)));
 		assert.deepEqual(results.slice(0, 50), results.slice(50));
 		assert.deepEqual(await counts(), { first: 27, second: 27 });
-		await assert.rejects(assign("blocked", "first", ["second"]), /disabled/);
-		await assert.rejects(assign("blocked", "auto", []), /No Antigravity/);
 		await writeFile(legacy, "no second import");
-		server = await server.restart(context);
+		const config = join(server.dataDir, "gursh.orbit.json");
+		async function configure(enabled: string[]) {
+			await writeFile(config, JSON.stringify({ antigravity: { enabled } }));
+			server = await server.restart(context);
+		}
+		await configure(["second"]);
+		await assert.rejects(assign("blocked", "first"), /disabled/);
+		assert.equal(await assign("balanced"), "first");
+		await configure([]);
+		await assert.rejects(assign("blocked"), /No Antigravity/);
+		await configure(["first", "second"]);
 		assert.equal(await assign("pinned"), "second");
 		assert.equal(await assign("new"), "first");
 		assert.deepEqual(await counts(), { first: 28, second: 27 });

@@ -24,6 +24,7 @@ import { AgentKind, AgentConversation, SessionWorkspace } from "@earendil-works/
 import { ids, owner, testServer, within, openPage } from "@earendil-works/pi-roam/v1/testing";
 import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { CodingAgentKind } from "../../contract.ts";
+import { AgentStore } from "../../provider/store.ts";
 
 it(
 	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents, titles, images, YOLO, OpenCode and hosted Executor grants and approvals",
@@ -219,6 +220,14 @@ it(
 			sessions.push(sessionOf(chat));
 			return thing;
 		}, context);
+		await server.host.root(async (ctx) => {
+			const store = await ctx.get(AgentStore, {});
+			const { setup } = await store.read({ thing }, ctx);
+			assert.ok(setup);
+			await assert.rejects(store.put({ thing, setup: { ...setup, bridge: "off" }, generation: -1 }, ctx));
+			await assert.rejects(store.change({ thing, mode: "default", generation: -1 }, ctx));
+			assert.deepEqual((await store.read({ thing }, ctx)).setup, setup);
+		}, context);
 		await check(3, 1, "Check native options.", " / two/demo / high / build");
 		if (page) {
 			const b = page.browser;
@@ -348,6 +357,22 @@ it(
 		await Promise.all([check(0, 17, "Executor resume", " / denied"), approve("deny", false, true)]);
 		await Promise.all([check(0, 18, "Executor resume", " / confirmed"), approve("once", false, true)]);
 		await check(0, 19, "Executor resume", " / denied");
+		await check(1, 4, "Executor wait");
+		const parked = await approve("wait");
+		assert.ok(parked);
+		await connection.root(async (ctx) => {
+			const place = await ctx.get(Workspace, { workspace: sessions[1] });
+			for (const provider of [openCode, other, thing])
+				await withTicks(place, "hide")!.hideThing({ thing: provider, shown: false }, ctx);
+		}, context);
+		await check(1, 4, null, " / denied");
+		await connection.root(async (ctx) => {
+			const inbox = await ctx.get(RequestInbox, {});
+			if ((await inbox.actionablePage({ limit: 5 }, ctx)).rows.some((row) => row.request === parked)) {
+				const stale = await ctx.get(Request, { request: parked });
+				await withTicks(stale, "respond")!.answer({ answer: { choice: "once" } }, ctx);
+			}
+		}, context);
 		await Promise.all([check(0, 20, "Executor write", " / denied"), approve("once", true)]);
 		await check(0, 21, "Executor read", " / unavailable");
 		assert.deepEqual(hosted.calls, ["captains.list", "captains.list", "threads.rename", "tasks.get", "resume"]);

@@ -9,6 +9,7 @@ import {
 	invalid,
 	type JsonValue,
 	method,
+	num,
 	obj,
 	type PiRoamPrincipal,
 	WorkspaceId,
@@ -38,7 +39,6 @@ import {
 	MANUAL,
 	nativeSettings,
 	pinOf,
-	profiles,
 	modeOf,
 	nativeChoice,
 	optedProvider,
@@ -49,9 +49,14 @@ import {
 } from "./permissions.ts";
 
 const AgentCatalog = acpPlugin.local("agent-catalog", {
-	version: 2,
+	version: 3,
 	params: {},
-	members: { probe: method(obj({ workspace: WorkspaceId, caller: Caller, agent: AgentName }), AgentSetup) },
+	members: {
+		probe: method(
+			obj({ workspace: WorkspaceId, caller: Caller, agent: AgentName }),
+			obj({ generation: num(), setup: AgentSetup }),
+		),
+	},
 });
 
 async function checkedMachine(workspace: WorkspaceId, caller: Caller, ctx: Ctx<PiRoamPrincipal>) {
@@ -79,9 +84,10 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 				const machine = await checkedMachine(workspace, caller, ctx);
 				if (machine !== device.thing.value)
 					throw invalid("args", "Orbit uses local CLI profiles. Choose This device.");
-				const settings = nativeSettings(config.value);
+				const state = config.value;
+				const settings = nativeSettings(state);
 				if (!settings) throw invalid("args", "Fix gursh.orbit.json before refreshing models.");
-				return probeOrbit(agent, settings);
+				return { generation: state.generation, setup: await probeOrbit(agent, settings) };
 			},
 		};
 	});
@@ -111,11 +117,7 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 				assign: async ({ scope }, ctx) => {
 					const { setup } = await store.read({ thing }, ctx);
 					if (setup?.agent !== "antigravity") throw invalid("args", "Use an Antigravity provider.");
-					const settings = nativeSettings(config.value);
-					return routes.assign(
-						{ scope, balance: setup.balance, enabled: settings ? profiles(settings) : [] },
-						ctx,
-					);
+					return routes.assign({ scope, balance: setup.balance }, ctx);
 				},
 				modes: object.derive([permissions], ([view]) => view?.modes ?? []),
 				mode: object.derive([permissions], ([view]) => view?.mode ?? ""),
@@ -159,7 +161,7 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 					const { setup } = await store.read({ thing }, ctx);
 					if (setup === undefined) return null;
 					const fresh = await said(catalog.probe({ workspace, caller, agent: setup.agent }, ctx));
-					await store.put({ thing, setup: fresh }, ctx);
+					await store.put({ thing, ...fresh }, ctx);
 					return null;
 				},
 				setMode: async ({ mode }, ctx) => {
@@ -168,13 +170,14 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 					if (!setup) throw invalid("args", "This coding agent is gone.");
 					if (mode === YOLO) {
 						const access = await ctx.get(OwnerAccess, { callerKey: callerKeyOf(caller) });
+						const state = config.value;
 						if (
 							caller.kind !== "person" ||
 							!access.owner.value ||
-							!permissionView(setup, thing, optedProvider(config.value)).available
+							!permissionView(setup, thing, optedProvider(state)).available
 						)
 							throw invalid("args", "YOLO requires local owner opt-in for this Antigravity provider.");
-						return store.change({ thing, mode: "default" }, ctx);
+						return store.change({ thing, mode: "default", generation: state.generation }, ctx);
 					}
 					if (!nativeChoice(mode) || !setup.modes.some(({ value }) => value === mode))
 						throw invalid("args", `The agent has no mode ${mode}.`);
@@ -193,10 +196,10 @@ export function serveAgents(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): 
 		making: async ({ thing, workspace, input, by }, ctx) => {
 			if (checkValue(Caller, by) !== undefined) throw invalid("args", "Only a person adds a coding agent.");
 
-			const setup = await said(
+			const fresh = await said(
 				(await ctx.get(AgentCatalog, {})).probe({ workspace, caller: by as Caller, agent: input.agent }, ctx),
 			);
-			await (await ctx.get(AgentStore, {})).put({ thing, setup }, ctx);
+			await (await ctx.get(AgentStore, {})).put({ thing, ...fresh }, ctx);
 		},
 		deleted: async (thing, ctx) => {
 			await (await ctx.get(AgentStore, {})).remove({ thing }, ctx);

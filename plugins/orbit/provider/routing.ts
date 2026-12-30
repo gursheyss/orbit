@@ -2,8 +2,10 @@ import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { statSync } from "node:fs";
-import { type FacetHost, invalid, method, num, obj, arr, str, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
+import { type FacetHost, invalid, method, num, obj, str, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
 import { acpPlugin } from "../plugin.ts";
+import { configFile, staleConfig } from "@earendil-works/pi-roam/v1/server";
+import { nativeSettings, PermissionsFile, profiles } from "./permissions.ts";
 import { Balance, Profile } from "./contract.ts";
 
 type Choice = "first" | "second";
@@ -21,10 +23,10 @@ const CursorTable = acpPlugin.table("rotation", {
 });
 const key = { id: "global" };
 export const Routes = acpPlugin.local("routes", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: {
-		assign: method(obj({ scope: str(), balance: Balance, enabled: arr(Profile) }), Profile),
+		assign: method(obj({ scope: str(), balance: Balance }), Profile),
 		counts: method(obj({}), obj({ first: num(), second: num() })),
 	},
 });
@@ -57,6 +59,8 @@ export function legacyRoutes(file = join(homedir(), ".local/state/pi/orbit/routi
 }
 export function serveRoutes(host: FacetHost<PiRoamPrincipal>) {
 	host.serve(Routes, (_params, self) => {
+		const file = configFile(self, PermissionsFile);
+		const config = self.follow(file.attach);
 		const rows = self.table(Assignments),
 			rotation = self.table(CursorTable);
 		async function initialize(ctx: Parameters<typeof self.tx>[1]) {
@@ -69,13 +73,20 @@ export function serveRoutes(host: FacetHost<PiRoamPrincipal>) {
 			}, ctx);
 		}
 		return {
-			assign: async ({ scope, balance, enabled }, ctx) => {
+			assign: async ({ scope, balance }, ctx) => {
 				if (!/^[a-f0-9]{64}$/.test(scope)) throw invalid("args", "Invalid route key.");
 				await initialize(ctx);
 				return self.tx(async (tx) => {
 					const assigned = await tx.get(rows, { scope });
 					if (assigned) return assigned.profile;
 					const cursor = { ...(await tx.get(rotation, key))! };
+					const state = config.value;
+					const settings = nativeSettings(state);
+					if (!settings) throw invalid("args", "Fix gursh.orbit.json before assigning a new profile.");
+					const enabled = profiles(settings);
+					tx.check(() => {
+						if (!file.current(state.generation)) throw staleConfig(PermissionsFile.name);
+					});
 					const rotate = balance === "auto" && enabled.includes("first") && enabled.includes("second");
 					const profile = rotate ? cursor.next : balance === "auto" ? enabled[0] : balance;
 					if (!profile) throw invalid("args", "No Antigravity profile is enabled in Orbit.");

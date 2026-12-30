@@ -18,6 +18,7 @@ import {
 import { conversationId, conversationKey, type ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
 	GenerationTask,
+	defineExtension,
 	hook,
 	type TaskId,
 	raiseAsAgents,
@@ -29,6 +30,7 @@ import {
 import { MachineProcesses, type MachineProcessStarter } from "@earendil-works/pi-roam/v1/worker/environments";
 import {
 	againWhen,
+	HarnessPlugins,
 	defineTool,
 	type OpenHarness,
 	SessionHarness,
@@ -46,6 +48,7 @@ import {
 	STEP_TOOL,
 	StepArgs,
 } from "./contract.ts";
+import { acpPlugin } from "../plugin.ts";
 import { startOf } from "../acp/long-text.ts";
 import { AGENT_TITLES } from "../acp/agents.ts";
 import { localProgram } from "../acp/local.ts";
@@ -140,6 +143,17 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 				steps.clear();
 			}
 		});
+		part.contribute(HarnessPlugins, [
+			defineExtension({
+				name: acpPlugin.id("executor-gate"),
+				hooks: [
+					executorGate(agents, (conversation, provider) => {
+						const kept = chats.get(`${conversation}/${provider}`);
+						return kept?.parent !== undefined && enabled.get(provider)?.() ? kept.executor : undefined;
+					}),
+				],
+			}),
+		]);
 		thingHarness(part, CodingAgentKind, (things) => {
 			learn.clear();
 			agents.clear();
@@ -175,10 +189,6 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 				again: againWhen([settings], inUse),
 				tools: inUse(settings.value) ? [stepTool(steps, agents), imageTool(steps)] : [],
 				hooks: [
-					executorGate(agents, (conversation, provider) => {
-						const kept = chats.get(`${conversation}/${provider}`);
-						return kept?.parent !== undefined && enabled.get(provider)?.() ? kept.executor : undefined;
-					}),
 					hook(GenerationTask, {
 						beforeRequest: async (_, api, context) => {
 							const { model } = await api.agent(context);
