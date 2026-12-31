@@ -126,7 +126,7 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 			desk.harness = () => harness.value;
 			desk.starter = () => starter.value;
 			desk.activity = () => {
-				const now = [...chats.values()].some(({ chat }) => chat.working) ? 1 : 0;
+				const now = [...chats.values()].some(({ chat }) => chat.busy) ? 1 : 0;
 				if (busy.value !== now) busy.set(now);
 			};
 			try {
@@ -147,10 +147,14 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 			defineExtension({
 				name: acpPlugin.id("executor-gate"),
 				hooks: [
-					executorGate(agents, (conversation, provider) => {
-						const kept = chats.get(`${conversation}/${provider}`);
-						return kept?.parent !== undefined && enabled.get(provider)?.() ? kept.executor : undefined;
-					}),
+					executorGate(
+						agents,
+						(conversation, provider) => {
+							const kept = chats.get(`${conversation}/${provider}`);
+							return kept?.parent !== undefined && enabled.get(provider)?.() ? kept.executor : undefined;
+						},
+						(thing) => [...desk.pin.values()].some((pin) => pin() === thing),
+					),
 				],
 			}),
 		]);
@@ -210,6 +214,7 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 							for (const [key, held] of chats)
 								if (key.startsWith(`${api.conversationId}/`)) {
 									held.release?.();
+									if (held.chat.handing) void held.chat.stop().catch(() => held.chat.close());
 									delete held.release;
 									delete held.parent;
 								}
@@ -346,7 +351,12 @@ function provider(
 				}
 				kept.parent = parent;
 				kept.executor = executor;
-				if (kept.bridge) kept.release = kept.bridge.activate({ ...binding, executor });
+				if (kept.bridge)
+					kept.release = kept.bridge.activate({
+						...binding,
+						executor,
+						handOff: (code, origin) => chat.handOff(code, origin),
+					});
 			}
 			clearTimeout(kept.idle);
 			{
@@ -354,7 +364,7 @@ function provider(
 				const rest = () => {
 					clearTimeout(held.idle);
 					held.idle = setTimeout(() => {
-						if (chat.working) {
+						if (chat.busy) {
 							rest();
 							return;
 						}
@@ -485,6 +495,12 @@ function stepTool(steps: Map<string, Step>, agents: ReadonlyMap<string, AgentNam
 				await over(step);
 			}
 			steps.delete(id);
+			if (step.yielded && step.status === "running") {
+				step.unfinished = true;
+				return {
+					output: [{ type: "text", text: `${step.title || "The agent"}: waiting for Pi to run a script.` }],
+				};
+			}
 			return {
 				output: [{ type: "text", text: startOf(step.text, OUTPUT_MAX) || step.title || "Done" }],
 				details: { changes: step.changes },

@@ -57,6 +57,8 @@ export function detailOf(call: ToolCallUpdate): string {
 		if (typeof command === "string") return command;
 		if (Array.isArray(command)) return command.join(" ");
 	}
+	if (typeof input === "object" && input !== null && "code" in input && typeof input.code === "string")
+		return input.code;
 	return textOf(call.content ?? []);
 }
 

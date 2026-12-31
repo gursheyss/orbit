@@ -8,6 +8,7 @@ import {
 	CODEMODE_TOOL_NAME,
 	GenerationTask,
 	LiveDoc,
+	namespacesOf,
 	NestedCallDoc,
 	ToolTask,
 	type CallToolResult,
@@ -19,7 +20,10 @@ import {
 	type Tx,
 } from "@earendil-works/pi-roam/v1/worker";
 
+import { SCRIPT_TOOL, type Handoff } from "../acp/handoff.ts";
+
 export type Binding = {
+	readonly handOff?: ((code: string, origin?: string) => Handoff | undefined) | undefined;
 	readonly durable: Harness;
 	readonly executor?: ExecutorReplies | undefined;
 	readonly enabled?: () => boolean;
@@ -99,6 +103,41 @@ function permits(name: string, field: string): boolean {
 	return name !== SESSION && (name !== SPAWN || SPAWN_FIELDS.has(field));
 }
 
+const CODEMODE_NOTE =
+	"Pi's Code Mode, not your own code or script tool: pass a whole Pi script as `code`, and Pi runs it where its `tools` and `api()` exist. Use Pi's own features from a script, such as widgets, canvases, documents, side panes, workspaces, sessions and questions to the person. Use your own tools for files and commands, and the executor_* tools for Executor. Pi checks permissions on every call. If a script waits for the person, do not run it again: its result will reach you.";
+
+export async function startScript(binding: Binding, args: JsonObject, origin: string | undefined) {
+	const { code } = args;
+	if (typeof code !== "string" || !code.trim() || Object.keys(args).length !== 1) return undefined;
+	if (!binding.handOff || !(await available(binding)).length) return undefined;
+	binding.signal.throwIfAborted();
+	return binding.handOff(code, origin);
+}
+
+async function scriptTool(binding: Binding) {
+	if (!binding.handOff || binding.enabled?.() === false) return [];
+	const context = withAbortSignal(binding.signal, BACKGROUND_CONTEXT);
+	const agent = await (await binding.durable.conversation(binding.conversation, context))?.agent(context);
+	const tool = agent?.tools.find(({ name }) => name === CODEMODE_TOOL_NAME);
+	if (!agent || !tool) return [];
+	const spaces = namespacesOf(agent.extensions);
+	const names = new Set(agent.callable.flatMap(({ name }) => spaces.get(name)?.name ?? []));
+	names.delete("mcp__executor");
+	const list = names.size ? `\nNamespaces for api("<namespace>"): ${[...names].sort().join(", ")}` : "";
+	return [
+		{
+			name: SCRIPT_TOOL,
+			description: `${CODEMODE_NOTE}${list}`,
+			inputSchema: {
+				type: "object",
+				properties: { code: { type: "string", description: tool.description } },
+				required: ["code"],
+				additionalProperties: false,
+			},
+		},
+	];
+}
+
 export async function executorCatalog(binding: Binding, pin: string | undefined) {
 	if (!pin) return "";
 	const tools = await available(binding, true);
@@ -129,6 +168,7 @@ export async function listTools(binding: Binding) {
 					"Start a Pi subagent with your current model and folder, including its native tools. Give it a name and task. Not a sandbox.";
 			return { name, description, inputSchema: { ...parameters, properties: Object.fromEntries(fields) } };
 		});
+	if (caller) native.unshift(...(await scriptTool(binding)));
 	const ex = caller === "main" ? linked(binding) : undefined;
 	if (!ex) return native;
 	const remote = tools.flatMap((tool) => {

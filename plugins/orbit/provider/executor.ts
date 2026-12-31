@@ -11,6 +11,7 @@ import {
 	type JsonObject,
 	type Tool,
 } from "@earendil-works/pi-roam/v1/worker";
+import { HANDOFF } from "../acp/handoff.ts";
 import { wordsOf } from "../acp/protocol-parse.ts";
 import { PermissionRequest } from "./contract.ts";
 import type { AgentName } from "../acp/types.ts";
@@ -82,13 +83,36 @@ function operation(name: string, args: JsonObject) {
 	return typeof action === "string" && /^[A-Za-z0-9_.-]{1,160}$/.test(action) ? action : name.slice(prefix.length);
 }
 const parentPrefix = "orbit-executor:";
+const CODING = new Set(["bash", "powershell", "read", "write", "edit"]);
+export function scriptRefusal(
+	name: string,
+	args: JsonObject,
+	thing: string | undefined,
+	hosted: (thing: string) => boolean,
+) {
+	if (name.startsWith(prefix) || (thing !== undefined && hosted(thing)))
+		return "Use the executor_* tools for Executor: Orbit asks a person before actions";
+	if (CODING.has(name)) return `Use your own tools instead of ${name}`;
+	if (
+		(name === "pi__subagents__tools__spawn" || name === "pi__subagents__tools__update") &&
+		["model", "tools", "schema"].some((key) => args[key] != null)
+	)
+		return "Orbit subagents use your model and native tools: leave out model, tools and schema";
+}
 export function executorGate(
 	agents: ReadonlyMap<string, AgentName>,
 	live: (conversation: string, provider: string) => ExecutorReplies | undefined,
+	hosted: (thing: string) => boolean = () => false,
 ) {
 	return hook(ToolTask, {
 		beforeTool: async (call, api, ctx) => {
 			const parent = call.parent?.callId;
+			if (parent?.startsWith(HANDOFF)) {
+				const tool = (await api.agent(ctx)).callable.find(({ name }) => name === call.name);
+				const thing = tool && "thing" in tool && typeof tool.thing === "string" ? tool.thing : undefined;
+				const block = scriptRefusal(call.name, call.arguments, thing, hosted);
+				return block ? { block } : undefined;
+			}
 			if (!parent?.startsWith(parentPrefix)) return;
 
 			const agent = await api.agent(ctx);

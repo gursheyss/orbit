@@ -2,7 +2,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { JsonObject } from "@earendil-works/pi-roam/v1/worker";
-import { type Binding, callTool, listTools } from "./bridge-tools.ts";
+import { type Binding, callTool, listTools, startScript } from "./bridge-tools.ts";
+import { SCRIPT_TOOL, type Handoff } from "../acp/handoff.ts";
 
 export type Bridge = {
 	readonly server: { type: "http"; name: string; url: string; headers: { name: string; value: string }[] };
@@ -11,7 +12,10 @@ export type Bridge = {
 };
 
 const HOST = "127.0.0.1";
-const REQUEST_BYTES = 64 * 1024;
+const REQUEST_BYTES = 1024 * 1024;
+const SCRIPT_RESPONSE_BYTES = 16 * 1024 * 1024;
+const HOLD_MS = 150_000;
+const BEAT_MS = 10_000;
 const RESPONSE_BYTES = 256 * 1024;
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const NAME = "orbit";
@@ -55,7 +59,58 @@ function json(
 	res.writeHead(status, { "Content-Type": "application/json" }).end(body);
 }
 
-async function rpc(turn: Turn, data: unknown, res: ServerResponse): Promise<void> {
+const STILL_RUNNING =
+	"Pi is still running this script, for example because it waits for the person. Do not run it again or repeat its actions. Finish your turn now, saying briefly what is pending: Pi sends you the result as soon as it is there.";
+
+async function hold(
+	call: Handoff,
+	id: Id,
+	token: unknown,
+	res: ServerResponse,
+	signal: AbortSignal,
+	holdMs: number,
+): Promise<void> {
+	const send = (message: object) => res.write(`data: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`);
+	let progress = 0;
+	const beat = setInterval(() => {
+		res.write(": waiting\n\n");
+		if (validId(token))
+			send({ method: "notifications/progress", params: { progressToken: token, progress: ++progress } });
+	}, BEAT_MS);
+	let timer: NodeJS.Timeout | undefined;
+	const late = new Promise<"late">((resolve) => {
+		timer = setTimeout(() => resolve("late"), holdMs);
+	});
+	const ended = new Promise<"ended">((resolve) => {
+		const end = () => resolve("ended");
+		res.once("close", end);
+		signal.addEventListener("abort", end, { once: true });
+		if (res.destroyed || signal.aborted) end();
+	});
+	try {
+		res.writeHead(200, { "Content-Type": "text/event-stream" });
+		res.write(": open\n\n");
+		const result = await Promise.race([call.result, late, ended]);
+		if (result === "ended") {
+			call.release(true);
+			res.end();
+			return;
+		}
+		if (result === "late") {
+			call.release(false);
+			send({ id, result: { content: [{ type: "text", text: STILL_RUNNING }] } });
+		} else if (!result) send(failure(id, -32800, "Cancelled"));
+		else if (Buffer.byteLength(JSON.stringify(result)) > SCRIPT_RESPONSE_BYTES)
+			send(failure(id, -32001, "Response too large. The script completed; do not run it again."));
+		else send({ id, result });
+		res.end();
+	} finally {
+		clearInterval(beat);
+		clearTimeout(timer);
+	}
+}
+
+async function rpc(turn: Turn, data: unknown, res: ServerResponse, holdMs: number): Promise<void> {
 	if (!object(data) || data.jsonrpc !== "2.0" || typeof data.method !== "string" || !safe(data)) {
 		return json(res, failure(null, -32600, "Invalid request"), 400);
 	}
@@ -101,6 +156,13 @@ async function rpc(turn: Turn, data: unknown, res: ServerResponse): Promise<void
 			case "tools/call": {
 				const { name, arguments: args = {} } = params;
 				if (typeof name !== "string" || !object(args)) return invalid();
+				if (name === SCRIPT_TOOL) {
+					const meta = object(params._meta) ? params._meta : {};
+					const origin = meta["claudecode/toolUseId"];
+					const call = await startScript(binding, args, typeof origin === "string" ? origin : undefined);
+					if (!call) return invalid();
+					return await hold(call, id, meta.progressToken, res, controller.signal, holdMs);
+				}
 				result = await callTool(binding, name, args);
 				if (!result) return invalid();
 				break;
@@ -111,7 +173,7 @@ async function rpc(turn: Turn, data: unknown, res: ServerResponse): Promise<void
 		signal.throwIfAborted();
 		json(res, { jsonrpc: "2.0", id, result });
 	} catch {
-		if (res.destroyed) return;
+		if (res.destroyed || res.headersSent) return;
 		json(res, signal.aborted ? failure(id, -32800, "Cancelled") : failure(id, -32603, "Pi tool failure"));
 	} finally {
 		res.off("close", cancel);
@@ -120,10 +182,11 @@ async function rpc(turn: Turn, data: unknown, res: ServerResponse): Promise<void
 }
 
 /** One streamable HTTP endpoint for one local ACP chat. No browser clients, redirects, SSE or shared port. */
-export async function createBridge(): Promise<Bridge> {
+export async function createBridge({ holdMs = HOLD_MS } = {}): Promise<Bridge> {
 	const authorization = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
 	let authority: string;
 	let active: Turn | undefined;
+	const requests: Turn["requests"] = new Map();
 	let pinned: Pick<Binding, "durable" | "conversation"> | undefined;
 	let closed = false;
 
@@ -166,7 +229,7 @@ export async function createBridge(): Promise<Bridge> {
 		} catch {
 			return json(res, failure(null, -32700, "Parse error"), 400);
 		}
-		await rpc(turn, data, res);
+		await rpc(turn, data, res, holdMs);
 	}
 
 	const server = createServer(
@@ -203,7 +266,7 @@ export async function createBridge(): Promise<Bridge> {
 			const controller = new AbortController();
 			const turn: Turn = {
 				binding: { ...binding, signal: controller.signal },
-				requests: new Map(),
+				requests,
 				deactivate() {
 					if (active !== turn) return;
 					active = undefined;

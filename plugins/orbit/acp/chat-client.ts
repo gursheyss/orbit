@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { interruption, unknownOutcome } from "./prompt-outcome.ts";
 import { grant } from "./permission.ts";
+import { Handoff, type HandoffResult, lateBlocks } from "./handoff.ts";
 import {
 	type ContentBlock,
 	methods,
@@ -38,6 +39,9 @@ export class Step {
 	text = "";
 	changes: FileChange[] = [];
 	status: "running" | "done" | "failed" = "running";
+	input: unknown;
+	yielded = false;
+	unfinished = false;
 
 	asks: (Permission & { readonly answer: (id: string | undefined) => void }) | undefined;
 
@@ -60,7 +64,7 @@ export class Step {
 				signal?.removeEventListener("abort", aborted);
 			};
 			const look = () => {
-				if (this.status === "running" && this.asks === undefined) return;
+				if (this.status === "running" && this.asks === undefined && !this.yielded) return;
 				stop();
 				resolve();
 			};
@@ -79,6 +83,7 @@ export class Step {
 export type TurnEvent =
 	| { readonly kind: "text" | "thought"; readonly text: string }
 	| { readonly kind: "step"; readonly step: Step }
+	| { readonly kind: "call"; readonly call: Handoff }
 	| {
 			readonly kind: "end";
 			readonly denied: boolean;
@@ -103,6 +108,10 @@ export class AgentChat {
 	#options: readonly Option[] = [];
 	#images = false;
 	#steps = new Map<string, Step>();
+	#calls = new Set<Handoff>();
+	#yielded = new Set<Step>();
+	#late: { id: string; blocks: ContentBlock[] }[] = [];
+	#received = new Set<string>();
 	#pictures = new Set<string>();
 	#pictureBytes = 0;
 	#events: TurnEvent[] = [];
@@ -159,6 +168,7 @@ export class AgentChat {
 				this.#options = options;
 				this.#freshCost = restored;
 				if (!restored) {
+					this.#received.clear();
 					this.heard = 0;
 					this.#cancelled = 0;
 					this.#costOffset = 0;
@@ -171,6 +181,103 @@ export class AgentChat {
 
 	get working(): boolean {
 		return this.#turn !== undefined;
+	}
+
+	get busy(): boolean {
+		return this.working || this.#calls.size > 0;
+	}
+
+	handOff(code: string, origin?: string): Handoff | undefined {
+		if (this.#turn === undefined || this.rejectAll) return undefined;
+		const running = [...this.#steps.values()].filter(({ status }) => status === "running");
+		const call = new Handoff(randomUUID(), code, origin);
+		this.#calls.add(call);
+		for (const step of running) this.#yield(step);
+		this.#tell({ kind: "call", call });
+		return call;
+	}
+
+	send(calls: readonly Handoff[]): void {
+		const known = [...this.#calls];
+		const beside = [...this.#steps.values()].some(
+			(step) => step.status === "running" && !known.some((call) => call.owns(step)),
+		);
+		for (const call of calls) call.send(beside);
+	}
+
+	#sent(id: string): Handoff | undefined {
+		return [...this.#calls].find((call) => call.sent && call.id === id);
+	}
+
+	handedOff(id: string): boolean {
+		return this.#sent(id) !== undefined;
+	}
+
+	deliver(id: string, result: HandoffResult): void {
+		const call = this.#sent(id);
+		if (!call) return;
+		this.#calls.delete(call);
+		for (const step of this.#yielded) if (call.owns(step)) this.#yielded.delete(step);
+		if (call.settle(result)) this.#received.add(id);
+		else this.#late.push({ id, blocks: lateBlocks(call, result) });
+		this.#resumeSteps();
+		this.#activity?.();
+	}
+
+	forget(call: Handoff): void {
+		this.#calls.delete(call);
+		call.settle(undefined);
+		this.#resumeSteps();
+	}
+
+	dropLate(): void {
+		this.#late = [];
+	}
+
+	get handing(): boolean {
+		return this.#calls.size > 0;
+	}
+
+	received(id: string): boolean {
+		return this.#received.has(id);
+	}
+
+	takeLate(): ContentBlock[] {
+		return this.#late
+			.splice(0)
+			.flatMap(({ id, blocks }) => {
+				this.#received.add(id);
+				return blocks;
+			})
+			.map((block) =>
+				block.type === "image" && !this.#images
+					? { type: "text", text: "[Image omitted: this agent cannot receive images.]" }
+					: block,
+			);
+	}
+
+	#yield(step: Step): void {
+		step.yielded = true;
+		this.#yielded.add(step);
+		step.changed();
+	}
+
+	#resumeSteps(): void {
+		if (this.#calls.size) return;
+		for (const step of this.#yielded) {
+			step.yielded = false;
+			if (!step.unfinished) continue;
+			step.unfinished = false;
+			if (this.#turn) this.#tell({ kind: "step", step });
+		}
+		this.#yielded.clear();
+	}
+
+	#dropCalls(): void {
+		for (const call of this.#calls) call.settle(undefined);
+		this.#calls.clear();
+		this.#yielded.clear();
+		this.#late = [];
 	}
 
 	get options(): readonly Option[] {
@@ -237,6 +344,7 @@ export class AgentChat {
 				this.#interruptedThrough = undefined;
 			} else {
 				this.waiting = undefined;
+				this.#late = [];
 				this.#interruptedThrough = through;
 			}
 			this.#inFlight = 0;
@@ -270,6 +378,7 @@ export class AgentChat {
 
 	async stop(): Promise<void> {
 		const turn = this.#turn;
+		this.#dropCalls();
 		if (!this.#link.connection && !turn) this.close();
 		this.waiting = undefined;
 		this.#cancelled = Math.max(this.#cancelled, this.#inFlight);
@@ -289,10 +398,13 @@ export class AgentChat {
 			}
 			clearTimeout(timer);
 		}
+		this.#dropCalls();
 		this.#events = [];
+		this.#activity?.();
 	}
 
 	close(): void {
+		this.#dropCalls();
 		this.#link.close();
 	}
 
@@ -392,6 +504,8 @@ export class AgentChat {
 			step = new Step(call.toolCallId, () => this.stop());
 			this.#steps.set(call.toolCallId, step);
 		}
+		if (call.rawInput !== undefined) step.input = call.rawInput;
+		if (fresh && this.#calls.size) this.#yield(step);
 		if (call.title != null) step.title = call.title;
 		if (call.kind != null) step.kind = toolOf(call.kind);
 		if (call.content != null) {
