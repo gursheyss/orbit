@@ -26,9 +26,8 @@ type Host = {
 	servers?: Servers | undefined;
 	open(): Promise<Pipe>;
 	folder: string;
-	agent?: AgentName | undefined;
+	agent: AgentName;
 	resume?: string | undefined;
-	onRestoreFailure: "fail" | "new";
 	title?: ((name: string) => void) | undefined;
 	update(update: SessionUpdate): void;
 	ask(request: RequestPermissionRequest): Promise<RequestPermissionResponse>;
@@ -142,7 +141,7 @@ export class AcpSession {
 	}
 }
 
-export function sessionRequest(cwd: string, agent?: AgentName): NewSessionRequest {
+export function sessionRequest(cwd: string, agent: AgentName): NewSessionRequest {
 	const request: NewSessionRequest = { cwd, mcpServers: [] };
 	if (agent !== "claude") return request;
 	return {
@@ -163,12 +162,11 @@ async function establish(
 	if (host.servers?.length) {
 		if (capabilities?.mcpCapabilities?.http !== true)
 			throw new Error(
-				"This agent does not advertise HTTP MCP. Disable Pi messaging in Orbit settings or update the agent.",
+				"This agent does not advertise HTTP MCP. Turn off Pi tools in Orbit settings or update the agent.",
 			);
 		at.mcpServers = host.servers;
 	}
 	if (known !== undefined) {
-		let reason = "The agent supports neither resume nor load.";
 		for (const method of [
 			capabilities?.sessionCapabilities?.resume != null ? methods.agent.session.resume : undefined,
 			capabilities?.loadSession ? methods.agent.session.load : undefined,
@@ -177,12 +175,10 @@ async function establish(
 			try {
 				const { configOptions } = await agent.request(method, { ...at, sessionId: known });
 				return { sessionId: known, configOptions, restored: true };
-			} catch (error) {
+			} catch {
 				connection.signal.throwIfAborted();
-				reason = wordsOf(error, "");
 			}
 		}
-		if (host.onRestoreFailure === "fail") throw new Error(`Could not restore ACP session ${known}: ${reason}`);
 	}
 	const { sessionId, configOptions } = await agent.request(methods.agent.session.new, at);
 	return { sessionId, configOptions, restored: false };

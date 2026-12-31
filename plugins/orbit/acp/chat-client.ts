@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { interruption, unknownOutcome } from "./prompt-outcome.ts";
-import { grant } from "./permission.ts";
-import { Handoff, type HandoffResult, lateBlocks } from "./handoff.ts";
+import { Handoff, type HandoffResult, lateBlocks, SCRIPT_TOOL } from "./handoff.ts";
 import {
 	type ContentBlock,
 	methods,
@@ -13,7 +12,7 @@ import {
 	type ToolCallUpdate,
 	type Usage as TurnUsage,
 } from "@agentclientprotocol/sdk/unstable";
-import { ALLOW_ALL, NEVER_ASK } from "../provider/contract.ts";
+import { NEVER_ASK } from "../provider/contract.ts";
 import { changesOf, detailOf, optionsOf, textOf, toolOf } from "./protocol-parse.ts";
 import type { AgentName, FileChange, Option, ToolKind } from "./types.ts";
 
@@ -42,6 +41,7 @@ export class Step {
 	input: unknown;
 	yielded = false;
 	unfinished = false;
+	held = false;
 
 	asks: (Permission & { readonly answer: (id: string | undefined) => void }) | undefined;
 
@@ -64,6 +64,7 @@ export class Step {
 				signal?.removeEventListener("abort", aborted);
 			};
 			const look = () => {
+				if (this.held) return;
 				if (this.status === "running" && this.asks === undefined && !this.yielded) return;
 				stop();
 				resolve();
@@ -100,7 +101,6 @@ export type Figures = {
 
 export class AgentChat {
 	readonly #link: AcpSession;
-	readonly #remote: boolean;
 	readonly #activity: (() => void) | undefined;
 	#selectedMode: string | undefined;
 	#denied = false;
@@ -110,7 +110,9 @@ export class AgentChat {
 	#steps = new Map<string, Step>();
 	#calls = new Set<Handoff>();
 	#yielded = new Set<Step>();
-	#late: { id: string; blocks: ContentBlock[] }[] = [];
+	#late: { id?: string; blocks: ContentBlock[] }[] = [];
+	#deferred = new Set<Promise<void>>();
+	#held = new Set<Step>();
 	#received = new Set<string>();
 	#pictures = new Set<string>();
 	#pictureBytes = 0;
@@ -139,12 +141,9 @@ export class AgentChat {
 	}
 	session = "";
 
-	#allowAll = false;
-	rejectAll = false;
-
 	constructor(at: {
 		readonly servers?: import("./session.ts").Servers | undefined;
-		readonly agent?: AgentName | undefined;
+		readonly agent: AgentName;
 		readonly activity?: () => void;
 		readonly title?: ((name: string) => void) | undefined;
 		readonly open: () => Promise<Pipe>;
@@ -152,12 +151,10 @@ export class AgentChat {
 		readonly resume?: string | undefined;
 		readonly interruptedThrough?: number | undefined;
 	}) {
-		this.#remote = at.agent !== undefined;
 		this.#activity = at.activity;
 		this.#interruptedThrough = at.interruptedThrough;
 		this.#link = new AcpSession({
 			...at,
-			onRestoreFailure: "new",
 			update: (update) => this.#update(update),
 			ask: (request) => this.#ask(request),
 			ready: ({ id, restored, images, options }) => {
@@ -184,11 +181,11 @@ export class AgentChat {
 	}
 
 	get busy(): boolean {
-		return this.working || this.#calls.size > 0;
+		return this.working || this.#calls.size > 0 || this.#deferred.size > 0;
 	}
 
 	handOff(code: string, origin?: string): Handoff | undefined {
-		if (this.#turn === undefined || this.rejectAll) return undefined;
+		if (this.#turn === undefined) return undefined;
 		const running = [...this.#steps.values()].filter(({ status }) => status === "running");
 		const call = new Handoff(randomUUID(), code, origin);
 		this.#calls.add(call);
@@ -219,7 +216,7 @@ export class AgentChat {
 		this.#calls.delete(call);
 		for (const step of this.#yielded) if (call.owns(step)) this.#yielded.delete(step);
 		if (call.settle(result)) this.#received.add(id);
-		else this.#late.push({ id, blocks: lateBlocks(call, result) });
+		else this.#late.push({ id, blocks: lateBlocks(`${SCRIPT_TOOL}:\n${call.code}`, result) });
 		this.#resumeSteps();
 		this.#activity?.();
 	}
@@ -230,8 +227,38 @@ export class AgentChat {
 		this.#resumeSteps();
 	}
 
+	defer(request: string, result: Promise<HandoffResult>): void {
+		for (const step of this.#steps.values())
+			if (step.status === "running") {
+				step.held = true;
+				this.#held.add(step);
+			}
+		const wait = result.then((value) => {
+			if (!this.#deferred.delete(wait)) return;
+			this.#late.push({ blocks: lateBlocks(request, value) });
+			this.#releaseSteps();
+			this.#activity?.();
+		});
+		this.#deferred.add(wait);
+	}
+
+	async lateReady(): Promise<void> {
+		if (!this.#late.length && this.#deferred.size) await Promise.race(this.#deferred);
+	}
+
 	dropLate(): void {
 		this.#late = [];
+		this.#deferred.clear();
+		this.#releaseSteps();
+	}
+
+	#releaseSteps(): void {
+		if (this.#deferred.size) return;
+		for (const step of this.#held) {
+			step.held = false;
+			step.changed();
+		}
+		this.#held.clear();
 	}
 
 	get handing(): boolean {
@@ -246,7 +273,7 @@ export class AgentChat {
 		return this.#late
 			.splice(0)
 			.flatMap(({ id, blocks }) => {
-				this.#received.add(id);
+				if (id !== undefined) this.#received.add(id);
 				return blocks;
 			})
 			.map((block) =>
@@ -277,7 +304,7 @@ export class AgentChat {
 		for (const call of this.#calls) call.settle(undefined);
 		this.#calls.clear();
 		this.#yielded.clear();
-		this.#late = [];
+		this.dropLate();
 	}
 
 	get options(): readonly Option[] {
@@ -291,25 +318,17 @@ export class AgentChat {
 
 	async choose({ model, effort, mode }: Choice): Promise<void> {
 		this.#selectedMode = undefined;
-		this.#allowAll = false;
 		await this.#set("model", model);
 		if (effort !== undefined) await this.#set("effort", effort);
-		if (this.#remote) {
-			if (!mode || mode === ALLOW_ALL || NEVER_ASK.includes(mode))
-				throw new Error("Choose a permission mode that can ask for approval.");
-			await this.#set("mode", mode);
-			this.#selectedMode = mode;
-		} else if (mode === ALLOW_ALL) {
-			this.#allowAll = true;
-			const own = optionOf(this.#options, "mode")?.choices.find(({ value }) => NEVER_ASK.includes(value));
-			if (own !== undefined) await this.#set("mode", own.value);
-		} else if (mode !== "") await this.#set("mode", mode);
+		if (!mode || NEVER_ASK.includes(mode)) throw new Error("Choose a permission mode that can ask for approval.");
+		await this.#set("mode", mode);
+		this.#selectedMode = mode;
 	}
 
 	prompt(content: readonly ContentBlock[], through = this.heard): void {
 		const connection = this.#link.connection;
 		if (connection === undefined || this.#turn !== undefined) throw new Error("The agent is not ready.");
-		if (this.#remote && (!this.#selectedMode || optionOf(this.#options, "mode")?.value !== this.#selectedMode))
+		if (!this.#selectedMode || optionOf(this.#options, "mode")?.value !== this.#selectedMode)
 			throw new Error("The agent has not confirmed the requested permission mode.");
 		if (!this.#images && content.some(({ type }) => type === "image"))
 			throw new Error("This agent cannot receive images. Choose an image-capable agent or send text instead.");
@@ -344,7 +363,7 @@ export class AgentChat {
 				this.#interruptedThrough = undefined;
 			} else {
 				this.waiting = undefined;
-				this.#late = [];
+				this.dropLate();
 				this.#interruptedThrough = through;
 			}
 			this.#inFlight = 0;
@@ -411,7 +430,7 @@ export class AgentChat {
 	async #set(wanted: "model" | "effort" | "mode", value: string): Promise<void> {
 		const option = optionOf(this.#options, wanted);
 		if (!option?.choices.some((choice) => choice.value === value)) {
-			if (!this.#remote || wanted === "effort" || (wanted === "model" && !option && value === "default")) return;
+			if (wanted === "effort" || (wanted === "model" && !option && value === "default")) return;
 			throw new Error(`The agent on this machine does not offer ${wanted} '${value}'.`);
 		}
 		if (option.value === value) return;
@@ -423,7 +442,7 @@ export class AgentChat {
 			value,
 		});
 		this.#options = optionsOf(configOptions);
-		if (this.#remote && wanted !== "effort" && optionOf(this.#options, wanted)?.value !== value)
+		if (wanted !== "effort" && optionOf(this.#options, wanted)?.value !== value)
 			throw new Error(`The agent did not confirm ${wanted} '${value}'.`);
 	}
 
@@ -523,13 +542,9 @@ export class AgentChat {
 	}
 
 	#ask({ toolCall, options }: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-		if (this.#turn === undefined || this.rejectAll) return Promise.resolve({ outcome: { outcome: "cancelled" } });
+		if (this.#turn === undefined) return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		if (this.#steps.get(toolCall.toolCallId)?.asks) return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		const step = this.#step(toolCall);
-		if (this.#allowAll) {
-			const answer = grant(options);
-			if (answer) return Promise.resolve(answer);
-		}
 		return new Promise((resolve) => {
 			step.asks = {
 				title: step.title,

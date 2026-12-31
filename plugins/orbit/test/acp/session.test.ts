@@ -14,6 +14,7 @@ function open(mode: string) {
 it("keeps the provider cursor on load without exposing replay", async (t) => {
 	const titles: string[] = [];
 	const chat = new AgentChat({
+		agent: "claude",
 		folder,
 		resume: "saved",
 		open: async () => open("load"),
@@ -24,6 +25,7 @@ it("keeps the provider cursor on load without exposing replay", async (t) => {
 	assert.equal(await chat.start(), true);
 	assert.equal(chat.heard, 42);
 	assert.deepEqual(titles, ["Restored title"]);
+	await chat.choose({ model: "demo", mode: "default", effort: undefined });
 	chat.prompt([{ type: "text", text: "hello" }]);
 	assert.deepEqual(await chat.next(), { kind: "text", text: "live:saved" });
 	assert.deepEqual(titles, ["Restored title", "Live title"]);
@@ -33,6 +35,7 @@ it("keeps the provider cursor on load without exposing replay", async (t) => {
 it("resets the provider cursor for a new session after failed resume", async (t) => {
 	const titles: string[] = [];
 	const chat = new AgentChat({
+		agent: "claude",
 		folder,
 		resume: "saved",
 		open: async () => open("resume"),
@@ -50,6 +53,7 @@ it("closes a late pipe without disturbing its replacement", async (t) => {
 	const late = Promise.withResolvers<Pipe>();
 	let first = true;
 	const chat = new AgentChat({
+		agent: "claude",
 		folder,
 		open: async () => {
 			if (first) return late.promise;
@@ -66,6 +70,7 @@ it("closes a late pipe without disturbing its replacement", async (t) => {
 	late.resolve(pipe);
 	await assert.rejects(pending, /closed/);
 	await pipe.ended;
+	await chat.choose({ model: "demo", mode: "default", effort: undefined });
 	chat.prompt([{ type: "text", text: "hello" }]);
 	assert.deepEqual(await chat.next(), { kind: "text", text: "live:fresh" });
 	assert.equal((await chat.next())?.kind, "end");

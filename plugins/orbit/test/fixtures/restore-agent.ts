@@ -17,6 +17,10 @@ function title(sessionId: string, text: string) {
 		params: { sessionId, update: { sessionUpdate: "session_info_update", title: text } },
 	});
 }
+const configOptions = ["model", "mode"].map((id) => {
+	const value = id === "model" ? "demo" : "default";
+	return { id, name: id, type: "select", currentValue: value, options: [{ name: value, value }] };
+});
 let resumed = false;
 createInterface({ input: process.stdin }).on("line", (line) => {
 	const { id, method, params }: { id: string | number; method: string; params: { sessionId: string } } =
@@ -26,7 +30,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		case "initialize":
 			return reply({ protocolVersion: 1, agentCapabilities });
 		case "session/new":
-			return reply({ sessionId: "fresh" });
+			return reply({ sessionId: "fresh", configOptions });
 		case "session/resume":
 			title(params.sessionId, "Failed resume");
 			resumed = true;
@@ -36,7 +40,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			title(params.sessionId, "Restored title");
 			title("unrelated", "Other session");
 			message(params.sessionId, "old");
-			return reply({});
+			return reply({ configOptions });
 		case "session/prompt":
 			title("unrelated", "Not current");
 			title(params.sessionId, "Live title");

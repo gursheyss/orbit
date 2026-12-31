@@ -1,11 +1,9 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import type { Message } from "@earendil-works/pi-roam/v1/worker";
 
 export type Receipt = { id: string; at: number; interrupted?: true };
 export function scopeOf(provider: string, conversation: string, identity: string | undefined, folder: string) {
-	const scope = createHash("sha256")
-		.update(JSON.stringify([conversation, identity, folder]))
-		.digest("hex");
+	const scope = hash("sha256", JSON.stringify([conversation, identity, folder]));
 	return `${provider}/v2:${scope}`;
 }
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import { it, type TestContext } from "node:test";
-import { BACKGROUND_CONTEXT as ctx, obj, str, untilAborted } from "@earendil-works/pi-roam/v1";
+import { arr, BACKGROUND_CONTEXT as ctx, obj, str, untilAborted } from "@earendil-works/pi-roam/v1";
 import {
 	CODEMODE_TOOL_NAME,
 	createModels,
@@ -21,13 +21,16 @@ import {
 	ToolTask,
 } from "@earendil-works/pi-roam/v1/worker";
 import { type Bridge, createBridge } from "../../provider/bridge.ts";
+import { Handoff, type HandoffResult } from "../../acp/handoff.ts";
+import type { Binding } from "../../provider/bridge-tools.ts";
+import { ExecutorReplies } from "../../provider/executor.ts";
+import { answerOf } from "../fixtures/mcp.ts";
 
-const READ = "pi__docs__tools__read";
-const LIST = "pi__subagents__tools__list";
+const READ = "mcp__executor__capy";
+const WIRE = "executor_capy";
+const PRIVATE = "mcp__executor__execute";
 const SEND = "pi__agent_to_agent__messages__send";
-const SPAWN = "pi__subagents__tools__spawn";
-const SESSION = "pi__sessions__session__config";
-const STOP = "pi__agent_to_agent__messages__stop";
+const PIN = "executor-thing";
 
 function headers(bridge: Bridge) {
 	return Object.fromEntries(bridge.server.headers.map(({ name, value }) => [name, value]));
@@ -49,8 +52,8 @@ const ping = { jsonrpc: "2.0", id: 0, method: "ping" };
 
 // Real Pi Durable scheduler, generation, hooks and nested ToolTask. Only the model and
 // the implementations behind the sample tool names are local test doubles.
-async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "main") {
-	const bridge = await createBridge();
+async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "main", holdMs?: number) {
+	const bridge = await createBridge(holdMs === undefined ? {} : { holdMs });
 	const models = createModels();
 	const fake = fauxProvider();
 	models.setProvider(fake.provider);
@@ -62,6 +65,7 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 	const step = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const started = Promise.withResolvers<TaskId>();
+	const slow = Promise.withResolvers<void>();
 	const seen: string[] = [];
 	const parents: (TaskId | undefined)[] = [];
 	const anchor = defineTask<null, { phase: "idle" }, null>({
@@ -74,36 +78,42 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 		abort: async (_, runtime, context) =>
 			runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 	});
-	const read = defineTool({
-		name: READ,
-		description: "Only for tests",
-		callers: ["tools"],
-		parameters: obj({ doc: str() }),
-		structuredOutputSchema: obj({ doc: str(), caller: str(), conversation: str() }),
-		execute: async ({ doc }, api, context) => {
-			seen.push(doc);
-			if (doc === "wait") {
-				started.resolve(api.taskId);
-				await untilAborted(context);
-			}
-			return {
-				structuredOutput: {
-					doc: doc === "large" ? "x".repeat(300_000) : doc,
-					caller: api.caller,
-					conversation: String(api.conversationId),
-				},
-				details: { private: "not part of the tool result" },
-			};
-		},
-	});
+	const hosted = <T extends object>(tool: T) => Object.assign(tool, { thing: PIN });
+	const read = hosted(
+		defineTool({
+			name: READ,
+			description: "Only for tests",
+			callers: ["tools"],
+			parameters: obj({ doc: str() }),
+			structuredOutputSchema: obj({
+				content: arr(str()),
+				structuredContent: obj({ doc: str(), caller: str(), conversation: str() }),
+			}),
+			execute: async ({ doc }, api, context) => {
+				seen.push(doc);
+				if (doc === "wait") {
+					started.resolve(api.taskId);
+					await untilAborted(context);
+				}
+				if (doc === "slow") await slow.promise;
+				return {
+					structuredOutput: {
+						content: [],
+						structuredContent: { doc, caller: api.caller, conversation: String(api.conversationId) },
+					},
+					details: { private: "not part of the tool result" },
+				};
+			},
+		}),
+	);
 	let requests = 0;
 	registry.install({
 		name: "test.bridge",
 		tasks: [anchor],
 		tools: [
 			read,
-			...[CODEMODE_TOOL_NAME, LIST, SEND, SPAWN, SESSION, STOP, "bash", "pi__sessions__session__configure"].map(
-				(name) =>
+			...[CODEMODE_TOOL_NAME, PRIVATE, SEND, "bash"].map((name) =>
+				hosted(
 					defineTool({
 						name,
 						description: name,
@@ -113,6 +123,7 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 							return {};
 						},
 					}),
+				),
 			),
 			defineTool({
 				name: "step",
@@ -167,7 +178,22 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 	]);
 	const submission = await conversation.submit({ type: "input", content: "test" }, ctx);
 	const parent = await ready.promise;
-	const binding = { durable, parent, conversation: conversation.id, signal: controller.signal };
+	const scripts: string[] = [];
+	const deferred: { request: string; result: Promise<HandoffResult> }[] = [];
+	const binding: Binding = {
+		durable,
+		parent,
+		conversation: conversation.id,
+		signal: controller.signal,
+		executor: new ExecutorReplies(PIN),
+		handOff: (code) => {
+			scripts.push(code);
+			const call = new Handoff("test", code);
+			if (code === "return 1") call.settle({ content: [{ type: "text", text: "one" }] });
+			return call;
+		},
+		defer: (request, result) => deferred.push({ request, result }),
+	};
 	const deactivate = bridge.activate(binding);
 	if (mode === "step") await step.promise;
 	return {
@@ -185,6 +211,9 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 		next,
 		finish,
 		submission,
+		scripts,
+		deferred,
+		slow,
 	};
 }
 
@@ -238,7 +267,7 @@ it("authenticates a loopback POST, refuses browser and foreign-host requests, an
 });
 
 it("calls a native nested task via Pi's MCP client, honoring validation, hooks and live grants", async (t) => {
-	const { bridge, binding, conversation, read, seen, parents, finish, submission } = await fixture(t);
+	const { bridge, binding, conversation, read, seen, parents, finish, submission, scripts } = await fixture(t);
 	const client = new McpClient({ name: "test", version: "1" });
 	t.after(() => client.close());
 	const hello = await client.connect(
@@ -249,28 +278,29 @@ it("calls a native nested task via Pi's MCP client, honoring validation, hooks a
 	const tools = await client.listTools();
 	assert.deepEqual(
 		tools.map((tool) => tool.name),
-		[READ, LIST, SEND, SPAWN, SESSION],
+		["pi_codemode", WIRE, "executor_more"],
 	);
-	assert.deepEqual(tools[0].inputSchema.required, ["doc"]);
-	const result = await client.callTool(READ, { doc: "intro" });
+	assert.deepEqual(tools[1].inputSchema.required, ["doc"]);
+	const result = await client.callTool(WIRE, { doc: "intro" });
 	const expected = { doc: "intro", caller: "tools", conversation: String(conversation.id) };
 	assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(expected) }]);
 	assert.deepEqual(parents, [binding.parent]);
-	assert.equal((await client.callTool(READ, {})).isError, true);
-	const blocked = await client.callTool(READ, { doc: "blocked" });
+	assert.equal((await client.callTool(WIRE, {})).isError, true);
+	const blocked = await client.callTool(WIRE, { doc: "blocked" });
 	assert.equal(blocked.isError, true);
 	assert.ok(!JSON.stringify(blocked).includes("internal denial"));
-	for (const name of ["bash", CODEMODE_TOOL_NAME, STOP, "pi__sessions__session__configure", "__proto__"]) {
+	for (const name of ["bash", CODEMODE_TOOL_NAME, SEND, READ, PRIVATE, "executor_execute", "__proto__"])
 		await assert.rejects(client.callTool(name, {}));
-	}
-	await assert.rejects(client.callTool(SESSION, { session: "other" }));
-	await assert.rejects(client.callTool(SPAWN, { location: "/elsewhere" }));
-	await assert.rejects(client.callTool(SPAWN, { tools: [] }));
+	assert.deepEqual((await client.callTool("pi_codemode", { code: "return 1" })).content, [
+		{ type: "text", text: "one" },
+	]);
+	await assert.rejects(client.callTool("pi_codemode", { code: "return 1", extra: true }));
+	assert.deepEqual(scripts, ["return 1"]);
 	await conversation.configure({ tools: { remove: [read] } }, ctx);
-	await assert.rejects(client.callTool(READ, { doc: "revoked" }));
+	await assert.rejects(client.callTool(WIRE, { doc: "revoked" }));
 	await conversation.configure({ tools: [read] }, ctx); // code mode was withdrawn
 	assert.deepEqual(await client.listTools(), []);
-	await assert.rejects(client.callTool(READ, { doc: "revoked" }));
+	await assert.rejects(client.callTool(WIRE, { doc: "revoked" }));
 	assert.deepEqual(seen, ["intro"]);
 	finish.resolve();
 	assert.equal((await submission.wait(ctx)).status, "done");
@@ -287,9 +317,9 @@ it("rejects main-only calls in a task-owned conversation even with inherited too
 	const body = (await response.json()) as { result: { tools: { name: string }[] } };
 	assert.deepEqual(
 		body.result.tools.map(({ name }) => name),
-		[READ, LIST, SESSION],
+		["pi_codemode"],
 	);
-	for (const name of [SEND, SPAWN]) assert.match(await (await post(bridge, call(name))).text(), /-32602/);
+	assert.match(await (await post(bridge, call(WIRE, { doc: "no" }))).text(), /-32602/);
 	assert.throws(() => bridge.activate({ ...binding, conversation: root.id }));
 	assert.equal((await post(bridge, ping)).status, 403);
 	assert.deepEqual(seen, []);
@@ -298,33 +328,47 @@ it("rejects main-only calls in a task-owned conversation even with inherited too
 it("keeps the bridge on during an ACP step and rebinds only when the next generation takes over", async (t) => {
 	const { bridge, binding, deactivate, release, next, parents, finish, submission, seen } = await fixture(t, "step");
 	assert.equal((await binding.durable.getTask(binding.parent, ctx))?.state.status, "waiting");
-	await post(bridge, call(READ, { doc: "during-step" }));
+	await post(bridge, call(WIRE, { doc: "during-step" }));
 	release.resolve();
 	const parent = await next.promise;
 	assert.notEqual(parent, binding.parent);
-	assert.match(await (await post(bridge, call(READ, { doc: "stale" }))).text(), /-32602/);
+	assert.match(await (await post(bridge, call(WIRE, { doc: "stale" }))).text(), /-32602/);
 	bridge.activate({ ...binding, parent });
 	deactivate(); // an old disposer must not affect the new turn
-	await post(bridge, call(READ, { doc: "after-step" }));
+	await post(bridge, call(WIRE, { doc: "after-step" }));
 	assert.deepEqual(parents, [binding.parent, parent]);
 	finish.resolve();
 	await submission.wait(ctx);
-	assert.match(await (await post(bridge, call(READ, { doc: "over" }))).text(), /-32602/);
+	assert.match(await (await post(bridge, call(WIRE, { doc: "over" }))).text(), /-32602/);
 	assert.deepEqual(seen, ["during-step", "after-step"]);
 });
 
-it("ignores tool notifications, bounds replies and cancels the native task, not only the HTTP wait", async (t) => {
+it("ignores tool notifications and cancels the native task, not only the HTTP wait", async (t) => {
 	const { bridge, binding, started, seen } = await fixture(t);
-	assert.equal((await post(bridge, { ...call(READ, { doc: "ignored" }), id: undefined })).status, 202);
+	assert.equal((await post(bridge, { ...call(WIRE, { doc: "ignored" }), id: undefined })).status, 202);
 	assert.deepEqual(seen, []);
-	const large = await post(bridge, call(READ, { doc: "large" }));
-	assert.match(await large.text(), /Response too large/);
-	const waiting = post(bridge, call(READ, { doc: "wait" }, 42));
+	const waiting = post(bridge, call(WIRE, { doc: "wait" }, 42));
 	const child = await started.promise;
 	const cancel = { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 42 } };
 	assert.equal((await post(bridge, cancel)).status, 202);
 	assert.match(await (await waiting).text(), /Cancelled/);
 	assert.equal((await binding.durable.waitForTask(child, ctx)).state.outcome.status, "aborted");
+});
+
+it("passes on an Executor result that outlives the hold, and never overlaps it with a script", async (t) => {
+	const { bridge, deferred, slow, scripts, seen } = await fixture(t, "main", 100);
+	const late = await answerOf(await post(bridge, call(WIRE, { doc: "slow" }, 7)), 7);
+	assert.match(JSON.stringify(late), /still running/);
+	const other = await answerOf(await post(bridge, call("pi_codemode", { code: "return 1" }, 8)), 8);
+	assert.match(JSON.stringify(other), /Not started/);
+	assert.deepEqual(scripts, []);
+	slow.resolve();
+	assert.equal(deferred.length, 1);
+	assert.match(deferred[0].request, /executor_capy.*slow/);
+	assert.match(JSON.stringify(await deferred[0].result), /slow/);
+	assert.deepEqual(seen, ["slow"]);
+	const after = await answerOf(await post(bridge, call("pi_codemode", { code: "return 1" }, 9)), 9);
+	assert.match(JSON.stringify(after), /one/);
 });
 
 it("aborts the child task if the HTTP client goes away", async (t) => {
@@ -333,7 +377,7 @@ it("aborts the child task if the HTTP client goes away", async (t) => {
 	const pending = fetch(bridge.server.url, {
 		method: "POST",
 		headers: { ...headers(bridge), "Content-Type": "application/json" },
-		body: JSON.stringify(call(READ, { doc: "wait" })),
+		body: JSON.stringify(call(WIRE, { doc: "wait" })),
 		signal: controller.signal,
 	});
 	const child = await started.promise;
@@ -347,7 +391,7 @@ it("fails closed on deactivation, abort and close", async (t) => {
 	deactivate();
 	assert.equal((await post(bridge, ping)).status, 403);
 	bridge.activate(binding);
-	const waiting = post(bridge, call(READ, { doc: "wait" }));
+	const waiting = post(bridge, call(WIRE, { doc: "wait" }));
 	const child = await started.promise;
 	controller.abort();
 	assert.match(await (await waiting).text(), /Cancelled/);
@@ -362,9 +406,9 @@ it("withdraws a disabled provider's cached tools even within an active generatio
 	const { bridge, binding, seen } = await fixture(t);
 	let enabled = true;
 	bridge.activate({ ...binding, enabled: () => enabled });
-	await post(bridge, call(READ, { doc: "allowed" }));
+	await post(bridge, call(WIRE, { doc: "allowed" }));
 	enabled = false;
-	assert.match(await (await post(bridge, call(READ, { doc: "refused" }))).text(), /-32602/);
+	assert.match(await (await post(bridge, call(WIRE, { doc: "refused" }))).text(), /-32602/);
 	const list = (await (await post(bridge, { ...ping, method: "tools/list" })).json()) as {
 		result: { tools: unknown[] };
 	};

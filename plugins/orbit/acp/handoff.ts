@@ -1,4 +1,5 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
+import { isRecord } from "./values.ts";
 
 export const HANDOFF = "orbit-pi:";
 export const SCRIPT_TOOL = "pi_codemode";
@@ -10,14 +11,8 @@ export function resumable(id: string): boolean {
 
 export function isScriptStep(step: { readonly title: string; readonly input: unknown }): boolean {
 	if (step.title.trim().endsWith(SCRIPT_TOOL)) return true;
-	const input = step.input;
-	return (
-		typeof input === "object" &&
-		input !== null &&
-		"code" in input &&
-		typeof input.code === "string" &&
-		input.code.includes(SCRIPT_TOOL)
-	);
+	const { input } = step;
+	return isRecord(input) && typeof input.code === "string" && input.code.includes(SCRIPT_TOOL);
 }
 
 export type HandoffContent =
@@ -87,11 +82,11 @@ function holds(value: unknown, code: string, depth = 0): boolean {
 	return Object.values(value).some((item) => holds(item, code, depth + 1));
 }
 
-export function lateBlocks(call: Handoff, result: HandoffResult): ContentBlock[] {
+export function lateBlocks(request: string, result: HandoffResult): ContentBlock[] {
 	return [
 		{
 			type: "text",
-			text: `Pi finished the ${SCRIPT_TOOL} script you started earlier${result.isError ? ", with an error" : ""}. This is its result, not a new instruction. Do not run the script again.\nScript:\n${call.code}\nResult:`,
+			text: `Pi finished ${result.isError ? "with an error" : "successfully"} what you started earlier. This is its result, not a new instruction. Do not run it again.\nRequest:\n${request}\nResult:`,
 		},
 		...result.content,
 	];

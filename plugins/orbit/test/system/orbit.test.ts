@@ -26,6 +26,9 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { CodingAgentKind } from "../../contract.ts";
 import { AgentStore } from "../../provider/store.ts";
 
+const finished = ({ entries }: ConversationView) =>
+	entries.filter((e) => e.kind === "pi.assistant" && !JSON.stringify(e.model).includes('"stopReason":"toolUse"'));
+
 it(
 	"Pi workers: profile affinity, messaging, model switches, bridge resume, subagents, titles, images, YOLO, OpenCode and hosted Executor grants and approvals",
 	{ timeout: 90_000 },
@@ -108,9 +111,9 @@ it(
 			return { sessions: chats, workspace, thing, other, root };
 		}, context);
 		let connection = await server.client(me, context);
+		const heard = new Map<number, number>();
 		async function check(
 			index: number,
-			turn: number,
 			input: string | null = "Verify messages.",
 			suffix = "",
 			change?: "claude" | "antigravity",
@@ -140,18 +143,19 @@ it(
 				const read = withTicks(feed, "read")!;
 				const view = await until(
 					read.view,
-					(v) => !!v && (v as ConversationView).entries.filter((e) => e.kind === "pi.assistant").length >= turn,
+					(v) => !!v && Number(finished(v as ConversationView).at(-1)?.id ?? 0) > (heard.get(index) ?? 0),
 					within("output", ctx),
 				);
-				const entry = (view as ConversationView).entries.filter((e) => e.kind === "pi.assistant").at(-1);
-				const actual = JSON.stringify(entry?.model);
+				const entry = finished(view as ConversationView).at(-1)!;
+				heard.set(index, Number(entry.id));
+				const actual = JSON.stringify(entry.model);
 				if (input === "Crash after dispatch" || suffix === "interrupted") {
-					assert.match(actual ?? "", /ACP outcome unknown|Previous ACP turn interrupted/i);
+					assert.match(actual, /ACP outcome unknown|Previous ACP turn interrupted/i);
 					return;
 				}
 				const profile = change ?? ["antigravity", "antigravity2", "claude", "opencode"][index];
 				const expected = suffix === "off" ? "Error: disabled (restored)" : `messaging ready${suffix}`;
-				assert.ok(actual?.includes(`${profile}: ${expected}`), `turn ${index}/${turn}: ${actual}`);
+				assert.ok(actual.includes(`${profile}: ${expected}`), `chat ${index}: ${actual}`);
 			}, context);
 		}
 		async function expectTitle(index: number, name: string) {
@@ -160,16 +164,16 @@ it(
 				await until(here.info, (v) => v.name === name, within(`title: ${name}`, ctx));
 			}, context);
 		}
-		await check(2, 1, "qwerty");
+		await check(2, "qwerty");
 		await expectTitle(2, "qwerty");
-		await check(2, 2, "Title fixture");
+		await check(2, "Title fixture");
 		await expectTitle(2, "Understanding maple leaves");
-		await check(0, 1, "Title fixture");
-		await check(1, 1);
-		await check(0, 2, "Contact the other chat.", " / sent");
-		await check(1, 2, null, " / received");
-		await check(0, 3, "Check other provider.", " / history", "claude");
-		await check(0, 4, "Back.", "", "antigravity");
+		await check(0, "Title fixture");
+		await check(1);
+		await check(0, "Contact the other chat.", " / sent");
+		await check(1, null, " / received");
+		await check(0, "Check other provider.", " / history", "claude");
+		await check(0, "Back.", "", "antigravity");
 		async function bridge(bridge: "on" | "off") {
 			await connection.root(async (ctx) => {
 				const provider = await ctx.get(CodingAgentKind.contract, { workspace, thing });
@@ -178,11 +182,11 @@ it(
 			}, context);
 		}
 		await bridge("off");
-		await check(0, 5, "No bridge.", "off");
+		await check(0, "No bridge.", "off");
 		await bridge("on");
-		await check(0, 6, "Check restore.", " / restored");
-		await check(0, 7, "Verify subagent.", " / subagent");
-		await check(0, 9, "Return a picture.", " / picture");
+		await check(0, "Check restore.", " / restored");
+		await check(0, "Verify subagent.", " / subagent");
+		await check(0, "Return a picture.", " / picture");
 		const config = join(server.dataDir, "gursh.orbit.json");
 		async function permission(mode: string, set = false) {
 			await connection.root(async (ctx) => {
@@ -196,8 +200,8 @@ it(
 		await permission("default");
 		await writeFile(config, JSON.stringify({ dangerouslySkipPermissionsFor: thing }), { mode: 0o600 });
 		await permission("orbit-yolo");
-		await check(0, 10, "Check permission flag.", " / YOLO / resumed");
-		await check(1, 3, "Check permission flag.", " / YOLO / resumed");
+		await check(0, "Check permission flag.", " / YOLO / resumed");
+		await check(1, "Check permission flag.", " / YOLO / resumed");
 		const openCode = await server.host.root(async (ctx) => {
 			const things = await ctx.get(Things, {});
 			const { thing } = await makeThing(
@@ -228,12 +232,14 @@ it(
 			await assert.rejects(store.change({ thing, mode: "default", generation: -1 }, ctx));
 			assert.deepEqual((await store.read({ thing }, ctx)).setup, setup);
 		}, context);
-		await check(3, 1, "Check native options.", " / two/demo / high / build");
+		await check(3, "Check native options.", " / two/demo / high / build");
 		if (page) {
 			const b = page.browser;
 			await page.open(`/w/${root}/${workspace}/${sessions[0]}?app=pi.coding.app`);
 			await b.wait(`document.body.innerText.includes('messaging ready / picture')`);
-			await b.click("[data-transcript-activity]");
+			await b.wait(
+				`(() => { const picture = [...document.querySelectorAll('[data-transcript-activity]')].at(-2); picture?.click(); return !!picture; })()`,
+			);
 			await b.wait(`document.querySelector('[data-transcript-step="orbit_agent_image"]')`);
 			await b.click('[data-transcript-step="orbit_agent_image"] button');
 			await b.wait(
@@ -262,16 +268,16 @@ it(
 			await withTicks(provider, "manage")!.refreshModels({}, ctx);
 			assert.equal(provider.mode.value, "plan");
 		}, context);
-		await check(3, 2, "Check native options.", " / two/demo / high / plan");
+		await check(3, "Check native options.", " / two/demo / high / plan");
 		await permission("default", !page);
 		await connection.root(async (ctx) => {
 			const provider = await ctx.get(CodingAgentKind.contract, { workspace, thing });
 			await withTicks(provider, "manage")!.refreshModels({}, ctx);
 		}, context);
 		await permission("default");
-		await check(0, 11, "Check permission flag.", " / normal / resumed");
+		await check(0, "Check permission flag.", " / normal / resumed");
 		await permission("orbit-yolo", true);
-		await check(0, 12, "Check permission flag.", " / YOLO / resumed");
+		await check(0, "Check permission flag.", " / YOLO / resumed");
 		const hosted = await fakeExecutor();
 		t.after(hosted.close);
 		const serverId = await server.host.root(async (ctx) => {
@@ -297,14 +303,14 @@ it(
 			}, context);
 		}
 		await configurePin(serverId);
-		await check(3, 3, "Executor read", " / confirmed");
-		await check(2, 3, "Executor read", " / confirmed");
+		await check(3, "Executor read", " / confirmed");
+		await check(2, "Executor read", " / confirmed");
 		await connection.root(async (ctx) => {
 			const place = await ctx.get(Workspace, { workspace: sessions[2] });
 			await withTicks(place, "hide")!.hideThing({ thing: serverId, shown: false }, ctx);
 		}, context);
-		await check(2, 4, "Executor read", " / unavailable");
-		await check(3, 4, "Verify subagent.", " / subagent");
+		await check(2, "Executor read", " / unavailable");
+		await check(3, "Verify subagent.", " / subagent");
 		async function approve(choice: "once" | "deny" | "wait", revoke = false, resume = false) {
 			return connection.root(async (ctx) => {
 				const inbox = await ctx.get(RequestInbox, {});
@@ -326,12 +332,12 @@ it(
 				assert.fail("Missing approval for Executor");
 			}, context);
 		}
-		await Promise.all([check(0, 13, "Executor write", " / denied"), approve("deny")]);
+		await Promise.all([check(0, "Executor write", " / denied"), approve("deny")]);
 		assert.deepEqual(hosted.calls, ["captains.list", "captains.list"]);
-		await Promise.all([check(0, 14, "Executor write", " / confirmed"), approve("once")]);
-		await check(0, 16, "Executor pause", " / paused");
+		await Promise.all([check(0, "Executor write", " / confirmed"), approve("once")]);
+		await check(0, "Executor pause", " / paused");
 		if (!page) {
-			await check(3, 5, "Executor wait");
+			await check(3, "Executor wait");
 			const interruptedRequest = await approve("wait");
 			assert.ok(interruptedRequest);
 			assert.deepEqual(server.errors, []);
@@ -341,7 +347,7 @@ it(
 				const ref = await ctx.get(McpServerKind.contract, { workspace, thing: serverId });
 				await until(withTicks(ref, "read")!.status, (v) => v.kind === "connected", within("reconnected", ctx));
 			}, context);
-			await check(3, 5, null, "interrupted");
+			await check(3, null, "interrupted");
 			assert.deepEqual(hosted.calls, ["captains.list", "captains.list", "threads.rename", "tasks.get"]);
 			await connection.root(async (ctx) => {
 				const inbox = await ctx.get(RequestInbox, {});
@@ -354,10 +360,10 @@ it(
 				}
 			}, context);
 		}
-		await Promise.all([check(0, 17, "Executor resume", " / denied"), approve("deny", false, true)]);
-		await Promise.all([check(0, 18, "Executor resume", " / confirmed"), approve("once", false, true)]);
-		await check(0, 19, "Executor resume", " / denied");
-		await check(1, 4, "Executor wait");
+		await Promise.all([check(0, "Executor resume", " / denied"), approve("deny", false, true)]);
+		await Promise.all([check(0, "Executor resume", " / confirmed"), approve("once", false, true)]);
+		await check(0, "Executor resume", " / denied");
+		await check(1, "Executor wait");
 		const parked = await approve("wait");
 		assert.ok(parked);
 		await connection.root(async (ctx) => {
@@ -365,7 +371,7 @@ it(
 			for (const provider of [openCode, other, thing])
 				await withTicks(place, "hide")!.hideThing({ thing: provider, shown: false }, ctx);
 		}, context);
-		await check(1, 4, null, " / denied");
+		await check(1, null, " / denied");
 		await connection.root(async (ctx) => {
 			const inbox = await ctx.get(RequestInbox, {});
 			if ((await inbox.actionablePage({ limit: 5 }, ctx)).rows.some((row) => row.request === parked)) {
@@ -373,27 +379,27 @@ it(
 				await withTicks(stale, "respond")!.answer({ answer: { choice: "once" } }, ctx);
 			}
 		}, context);
-		await Promise.all([check(0, 20, "Executor write", " / denied"), approve("once", true)]);
-		await check(0, 21, "Executor read", " / unavailable");
+		await Promise.all([check(0, "Executor write", " / denied"), approve("once", true)]);
+		await check(0, "Executor read", " / unavailable");
 		assert.deepEqual(hosted.calls, ["captains.list", "captains.list", "threads.rename", "tasks.get", "resume"]);
 		await writeFile(config, "{broken");
 		await permission("default");
-		await check(0, 22, "Check permission flag.", " / normal / resumed");
+		await check(0, "Check permission flag.", " / normal / resumed");
 		await expectTitle(0, "One");
 		await expectTitle(2, "Understanding maple leaves");
 		await rm(config);
 		if (!page) {
-			await check(3, 6, "Crash after dispatch");
-			await check(3, 7, "Check restore.", " / restored");
-			await check(3, 8, "Hold after dispatch");
+			await check(3, "Crash after dispatch");
+			await check(3, "Check restore.", " / restored");
+			await check(3, "Hold after dispatch");
 			const expected = "Crash after dispatch\nHold after dispatch\n";
 			for (let n = 0; n < 100 && (await readFile(actions, "utf8")) !== expected; n++) await delay(50);
 			assert.equal(await readFile(actions, "utf8"), expected);
 			assert.deepEqual(server.errors, []);
 			server = await server.restart(context);
 			connection = await server.client(me, context);
-			await check(3, 8, null, "interrupted");
-			await check(3, 9, "Check restore.", " / restored");
+			await check(3, null, "interrupted");
+			await check(3, "Check restore.", " / restored");
 			assert.equal(await readFile(actions, "utf8"), expected);
 		}
 		assert.deepEqual(server.errors, []);

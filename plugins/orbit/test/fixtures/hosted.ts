@@ -45,7 +45,9 @@ export async function fakeExecutor() {
 				structuredContent:
 					params.arguments.operation === "tasks.get"
 						? { status: "approval-required", requestId: "held", message: "Read fixture task?" }
-						: { status: "completed", fixture: "confirmed" },
+						: params.arguments.operation === "threads.list"
+							? { status: "completed", text: "x".repeat(9_000) }
+							: { status: "completed", fixture: "confirmed" },
 				_meta: { private: "never disclose" },
 			};
 		}

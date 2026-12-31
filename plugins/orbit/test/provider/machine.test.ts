@@ -6,7 +6,7 @@ import { commandOf, machinePipe } from "../../acp/machine.ts";
 import type { AgentName } from "../../acp/types.ts";
 import { MANUAL, modeOf, permissionView, YOLO } from "../../provider/permissions.ts";
 import { sessionScope } from "../../provider/worker.ts";
-import { ALLOW_ALL, remoteMode, NEVER_ASK } from "../../provider/contract.ts";
+import { NEVER_ASK } from "../../provider/contract.ts";
 
 it("keeps unrelated variables out of the agent even when the machine merges environments", () => {
 	const program = {
@@ -58,8 +58,6 @@ it("rejects stored blanket grants, preserves chosen modes and resets missing cho
 		const modes = [...NEVER_ASK, fallback, "plan"].map((value) => ({ value, name: value }));
 		for (const mode of [...NEVER_ASK, "gone"]) assert.equal(modeOf({ agent, mode, modes }), fallback);
 		assert.equal(modeOf({ agent, mode: "plan", modes }), "plan");
-		assert.equal(remoteMode(agent, ALLOW_ALL), fallback);
-		assert.equal(remoteMode(agent, "plan"), "plan");
 	}
 });
 

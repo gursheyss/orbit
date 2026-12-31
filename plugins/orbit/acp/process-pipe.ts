@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import type { Pipe } from "./session.ts";
+import { stderrTail } from "./values.ts";
 
 const children = new Set<ChildProcess>();
 
@@ -30,14 +31,8 @@ export function pipeTo(
 	children.add(child);
 	let closing = false;
 	let force: NodeJS.Timeout | undefined;
-	let stderr = "";
-	let omitted = 0;
-	child.stderr.on("data", (data: Buffer) => {
-		if (at.env.ANTHROPIC_AUTH_TOKEN) return;
-		const all = stderr + data.toString();
-		omitted += Math.max(0, all.length - 2_000);
-		stderr = all.slice(-2_000);
-	});
+	const stderr = stderrTail(at.env);
+	child.stderr.on("data", stderr.add);
 	child.stdin.on("error", () => {});
 	const ended = new Promise((resolve) => {
 		const done = () => {
@@ -49,7 +44,7 @@ export function pipeTo(
 		};
 		child.once("exit", done);
 		child.once("error", (error) => {
-			stderr ||= error.message;
+			stderr.failed(error.message);
 			if (child.pid === undefined) done();
 		});
 	});
@@ -64,7 +59,7 @@ export function pipeTo(
 	return {
 		input: Writable.toWeb(child.stdin),
 		output: Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
-		stderr: () => (omitted ? `[${omitted} characters omitted] ${stderr}` : stderr),
+		stderr: stderr.read,
 		ended,
 		close,
 	};

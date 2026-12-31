@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { afterEach, beforeEach, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-roam/v1/worker";
-import { ACP_API, ALLOW_ALL, IMAGE_TOOL, STEP_TOOL } from "../../provider/contract.ts";
+import { ACP_API, IMAGE_TOOL, STEP_TOOL } from "../../provider/contract.ts";
 import { AgentChat, type Pipe, type Step } from "../../acp/chat-client.ts";
 import { pipeTo } from "../../acp/process-pipe.ts";
 import { respond, type Turn } from "../../provider/stream-response.ts";
@@ -26,24 +26,22 @@ let chat: AgentChat;
 let steps: Map<string, Step>;
 let messages: Message[];
 let now = 1;
-let mode = "";
+let mode = "default";
 const newChat = ({
 	resume,
 	interruptedThrough,
 	activity = () => {},
-	agent,
-	initialMode = "",
+	initialMode = "default",
 }: {
 	resume?: string | undefined;
 	interruptedThrough?: number;
 	activity?: () => void;
-	agent?: "codex";
 	initialMode?: string;
 } = {}) =>
 	new AgentChat({
 		folder: tmpdir(),
 		activity,
-		agent,
+		agent: "codex",
 		resume,
 		interruptedThrough,
 		open: async () => pipeTo(process.execPath, [FAKE, initialMode], { cwd: tmpdir(), env: {} }),
@@ -52,7 +50,7 @@ beforeEach(() => {
 	chat = newChat();
 	steps = new Map();
 	messages = [];
-	mode = "";
+	mode = "default";
 });
 afterEach(() => chat.close());
 
@@ -127,18 +125,8 @@ it("waits for a person before a step the agent asks about", async () => {
 	assert.equal((await ask()).stopReason, "stop");
 });
 
-it("answers yes by itself in the mode that allows everything, also for an agent without one of its own", async () => {
-	mode = ALLOW_ALL;
-	user("edit");
-	const first = await ask();
-	await run(first);
-	assert.deepEqual([steps.get("t1")?.asks, steps.get("t1")?.status], [undefined, "done"]);
-	assert.equal((await ask()).stopReason, "stop");
-});
-
 it("never grants a request from a stored blanket permission", async () => {
-	chat = newChat({ agent: "codex" });
-	mode = ALLOW_ALL;
+	mode = "allow-all";
 	user("edit");
 	assert.equal((await ask()).stopReason, "error");
 	assert.equal(steps.size, 0);
@@ -308,42 +296,12 @@ for (const reason of ["refusal", "max_tokens", "max_turn_requests", "cancelled"]
 		assert.deepEqual(textOf(await ask()), ["echo"]);
 	});
 
-it("refuses permissions and closes the chat in plain mode", async () => {
-	let closed = false;
-	const plainChat = new AgentChat({
-		folder: tmpdir(),
-		open: async () => {
-			const pipe = pipeTo(process.execPath, [FAKE], { cwd: tmpdir(), env: {} });
-			return {
-				...pipe,
-				close: () => {
-					closed = true;
-					pipe.close();
-				},
-			};
-		},
-	});
-	user("edit");
-	const answer = await respond(model, async () => ({
-		chat: plainChat,
-		name: "codex",
-		choice: { model: "b", effort: undefined, mode: "" },
-		messages: [...messages],
-		signal: undefined,
-		stepped: () => {},
-		plain: true,
-		learned: () => {},
-	})).result();
-	assert.equal(answer.stopReason, "stop");
-	assert.equal(closed, true);
-});
-
 it("namespaces step keys returned from stepped", async () => {
 	user("work");
 	const answer = await respond(model, async () => ({
 		chat,
 		name: "codex",
-		choice: { model: "b", effort: undefined, mode: "" },
+		choice: { model: "b", effort: undefined, mode: "default" },
 		messages: [...messages],
 		signal: undefined,
 		stepped: (step) => {
@@ -364,6 +322,7 @@ it("namespaces step keys returned from stepped", async () => {
 it("does not start a turn when aborted during startup", async () => {
 	const stop = new AbortController();
 	const slowChat = new AgentChat({
+		agent: "codex",
 		folder: tmpdir(),
 		open: async () => {
 			await new Promise((resolve) => setTimeout(resolve, 100));
@@ -375,7 +334,7 @@ it("does not start a turn when aborted during startup", async () => {
 	const answer = await respond(model, async () => ({
 		chat: slowChat,
 		name: "codex",
-		choice: { model: "b", effort: undefined, mode: "" },
+		choice: { model: "b", effort: undefined, mode: "default" },
 		messages: [...messages],
 		signal: stop.signal,
 		stepped: () => {},
@@ -398,16 +357,15 @@ it("does not double-count cumulative cost after reconnect", async () => {
 });
 
 it("refuses a missing permission mode before sending the prompt", async () => {
-	chat = newChat({ agent: "codex" });
-	mode = "default";
+	chat = newChat({ initialMode: "" });
 	user("echo");
 	assert.equal((await ask()).stopReason, "error");
 });
 
 it("does not substitute another model when the target lacks the requested one", async () => {
-	chat = newChat({ agent: "codex" });
+	chat = newChat();
 	await chat.start();
-	await assert.rejects(chat.choose({ model: "absent", effort: undefined, mode: "" }), /model/);
+	await assert.rejects(chat.choose({ model: "absent", effort: undefined, mode: "default" }), /model/);
 });
 
 it("keeps a worker busy throughout a permission decision", async () => {
@@ -430,7 +388,7 @@ it("keeps a worker busy throughout a permission decision", async () => {
 
 it("closes a late machine process when startup was cancelled", async () => {
 	const opening = Promise.withResolvers<Pipe>();
-	chat = new AgentChat({ folder: tmpdir(), open: () => opening.promise });
+	chat = new AgentChat({ agent: "codex", folder: tmpdir(), open: () => opening.promise });
 	const started = chat.start();
 	chat.close();
 	const pipe = pipeTo(process.execPath, [FAKE], { cwd: tmpdir(), env: {} });
@@ -553,7 +511,7 @@ it("sends a result the agent stopped waiting for as a follow-up, once", async ()
 	call.release(false);
 	answered(call.id, "two");
 	const text = textOf(await ask()).join("");
-	assert.match(text, /Do not run the script again/);
+	assert.match(text, /Do not run it again/);
 	assert.equal(text.match(/two/g)?.length, 1);
 	user("echo");
 	assert.doesNotMatch(textOf(await ask()).join(""), /two/);
@@ -586,7 +544,7 @@ it("refuses an unsupported image instead of sending only the caption", async () 
 });
 
 it("requires a supported, confirmed remote mode before prompting", async () => {
-	chat = newChat({ agent: "codex", initialMode: "locked" });
+	chat = newChat({ initialMode: "locked" });
 	await chat.start();
 	for (const value of ["", "yolo", "absent", "default"]) {
 		await assert.rejects(chat.choose({ model: "b", effort: undefined, mode: value }), /mode/);
@@ -595,7 +553,7 @@ it("requires a supported, confirmed remote mode before prompting", async () => {
 });
 
 it("applies a new remote mode to a queued follow-up after the current prompt ends", async () => {
-	chat = newChat({ agent: "codex", initialMode: "yolo" });
+	chat = newChat({ initialMode: "yolo" });
 	mode = "default";
 	user("work");
 	await run(await ask());
@@ -603,13 +561,6 @@ it("applies a new remote mode to a queued follow-up after the current prompt end
 	mode = "plan";
 	user("mode");
 	assert.deepEqual(textOf(await ask()), ["Done.\n\nplan"]);
-});
-
-it("keeps explicit native bypass modes available locally", async () => {
-	chat = newChat({ initialMode: "default" });
-	mode = "yolo";
-	user("mode");
-	assert.deepEqual(textOf(await ask()), ["yolo"]);
 });
 
 const picture = {

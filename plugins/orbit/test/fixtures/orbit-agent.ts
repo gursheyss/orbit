@@ -1,28 +1,19 @@
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { type Connection, rpc as request } from "./mcp.ts";
 const send = (packet: object) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...packet })}\n`);
 const profile = process.argv[2];
-let connection: { url: string; headers: { name: string; value: string }[] } | undefined;
-let n = 0;
+let connection: Connection | undefined;
 let restored = false;
 async function rpc(method: string, params: object = {}) {
 	if (!connection) throw new Error("no bridge");
-	const response = await fetch(connection.url, {
-		method: "POST",
-		headers: {
-			"content-type": "application/json",
-			...Object.fromEntries(connection.headers.map(({ name, value }) => [name, value])),
-		},
-		body: JSON.stringify({ jsonrpc: "2.0", id: ++n, method, params }),
-	});
-	if (!response.ok) throw new Error(`MCP status ${response.status}`);
-	const data = (await response.json()) as {
-		result?: { tools?: { name: string }[]; isError?: boolean; content?: { text: string }[] };
-		error?: { code: number };
-	};
-	if (!data.result || data.result.isError)
-		throw new Error(`MCP ${method} failed: ${data.error?.code ?? data.result?.content?.[0]?.text}`);
-	return data.result;
+	const { result, error } = await request(connection, method, params);
+	if (!result || result.isError) throw new Error(`MCP ${method} failed: ${error?.code ?? result?.content?.[0]?.text}`);
+	return result;
+}
+async function script(code: string) {
+	const { content } = await rpc("tools/call", { name: "pi_codemode", arguments: { code } });
+	return JSON.parse(content!.at(-1)!.text);
 }
 function select(id: string, currentValue: string, values: string[]) {
 	return { id, name: id, type: "select", currentValue, options: values.map((value) => ({ name: value, value })) };
@@ -77,28 +68,20 @@ for await (const line of createInterface({ input: process.stdin })) {
 			}
 			if (!connection) throw new Error(restored ? "disabled (restored)" : "disabled");
 			const { tools } = await rpc("tools/list");
-			const tool = "pi__agent_to_agent__messages__list";
+			const names = tools?.map(({ name }) => name) ?? [];
+			if (!names.includes("pi_codemode") || names.some((name) => /^(pi|mcp)__/.test(name)))
+				throw new Error(`unexpected tools: ${names}`);
 			if (question.includes("Child fixture")) {
-				if (
-					tools?.some(
-						({ name }) => name === tool || name === "pi__subagents__tools__spawn" || name.startsWith("executor_"),
-					)
-				)
-					throw new Error("excess authority");
+				if (names.some((name) => name.startsWith("executor_"))) throw new Error("excess authority");
 				text += "child scope OK";
 			} else {
-				if (!tools?.some(({ name }) => name === tool)) throw new Error(`no session list (${tools?.length} tools)`);
-				const answer = await rpc("tools/call", { name: tool, arguments: {} });
-				const listed = JSON.parse(answer.content![0].text);
+				const listed = question.startsWith("Executor ")
+					? { sessions: [] }
+					: await script("return await tools.pi__agent_to_agent__messages__list({})");
 				if (!Array.isArray(listed.sessions)) throw new Error("bad session list");
 				text += "messaging ready";
 				if (question.startsWith("Executor ")) {
-					const names = tools?.map((t) => t.name) ?? [];
-					if (
-						names.includes("executor_execute") ||
-						names.includes("executor_unrelated") ||
-						names.some((n) => n.startsWith("mcp__"))
-					)
+					if (names.includes("executor_execute") || names.includes("executor_unrelated"))
 						throw new Error("exposed private tool");
 					if (!names.includes("executor_capy")) {
 						const attempt = await rpc("tools/call", {
@@ -150,11 +133,9 @@ for await (const line of createInterface({ input: process.stdin })) {
 				}
 				if (question === "Check restore." && restored) text += " / restored";
 				if (question === "Verify subagent.") {
-					const child = await rpc("tools/call", {
-						name: "pi__subagents__tools__spawn",
-						arguments: { name: "check", task: "Child fixture", once: true },
-					});
-					const outcome = JSON.parse(child.content![0].text);
+					const outcome = await script(
+						'return await tools.pi__subagents__tools__spawn({ name: "check", task: "Child fixture", once: true })',
+					);
 					if (!outcome.text?.includes("child scope OK"))
 						throw new Error("child mismatch: " + JSON.stringify(outcome));
 					text += " / subagent";
@@ -179,10 +160,8 @@ for await (const line of createInterface({ input: process.stdin })) {
 				if (question === "Contact the other chat.") {
 					const target = listed.sessions.find((s: { name: string }) => s.name === "Two");
 					if (!target) throw new Error("target chat missing");
-					await rpc("tools/call", {
-						name: "pi__agent_to_agent__messages__send",
-						arguments: { session: target.session, message: "Hello, second profile." },
-					});
+					const message = { session: target.session, message: "Hello, second profile." };
+					await script(`return await tools.pi__agent_to_agent__messages__send(${JSON.stringify(message)})`);
 					text += " / sent";
 				} else if (question.includes("Hello, second profile.")) {
 					text += question.includes('<sender kind="agent"') ? " / received" : " / missing sender";

@@ -1,4 +1,4 @@
-import { createHash, hash } from "node:crypto";
+import { hash } from "node:crypto";
 import {
 	contribute,
 	type Context,
@@ -38,16 +38,7 @@ import {
 	thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
-import {
-	remoteMode,
-	CodingAgentKind,
-	LAUNCH,
-	Launch,
-	PermissionRequest,
-	IMAGE_TOOL,
-	STEP_TOOL,
-	StepArgs,
-} from "./contract.ts";
+import { CodingAgentKind, LAUNCH, Launch, PermissionRequest, IMAGE_TOOL, STEP_TOOL, StepArgs } from "./contract.ts";
 import { acpPlugin } from "../plugin.ts";
 import { startOf } from "../acp/long-text.ts";
 import { AGENT_TITLES } from "../acp/agents.ts";
@@ -92,6 +83,12 @@ type Kept = {
 	idle: NodeJS.Timeout | undefined;
 };
 
+function shut({ bridge, chat, idle }: Kept): void {
+	clearTimeout(idle);
+	bridge?.close();
+	chat.close();
+}
+
 export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSelf): void {
 	const desk: Desk = {
 		enabled: new Map(),
@@ -133,11 +130,7 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 				await untilAborted(ctx);
 			} finally {
 				delete desk.activity;
-				for (const { chat, idle, bridge } of chats.values()) {
-					bridge?.close();
-					clearTimeout(idle);
-					chat.close();
-				}
+				for (const kept of chats.values()) shut(kept);
 				chats.clear();
 				desk.requests.clear();
 				steps.clear();
@@ -295,7 +288,8 @@ function provider(
 			const currentPin = () => desk.pin.get(launch.thing)?.();
 			const pin = active ? kept?.executor?.pin : launch.bridge === "on" ? currentPin() : undefined;
 			const catalog = active ? kept!.catalog : await executorCatalog(binding, pin);
-			const executor = active ? kept?.executor : catalog && pin ? new ExecutorReplies(pin, currentPin) : undefined;
+			const same = active || (continuing && kept?.executor?.pin === pin && kept?.catalog === catalog);
+			const executor = same ? kept?.executor : catalog && pin ? new ExecutorReplies(pin, currentPin) : undefined;
 			if (
 				kept !== undefined &&
 				(kept.scope !== scope ||
@@ -306,10 +300,9 @@ function provider(
 					Boolean(kept.bridge) !== (launch.bridge === "on") ||
 					(!continuing && (!saved || saved.interruptedThrough !== undefined)))
 			) {
-				clearTimeout(kept.idle);
 				kept.bridge?.close();
 				await kept.chat.stop();
-				kept.chat.close();
+				shut(kept);
 				chats.delete(key);
 				kept = undefined;
 			}
@@ -356,6 +349,7 @@ function provider(
 						...binding,
 						executor,
 						handOff: (code, origin) => chat.handOff(code, origin),
+						defer: (request, result) => chat.defer(request, result),
 					});
 			}
 			clearTimeout(kept.idle);
@@ -368,8 +362,7 @@ function provider(
 							rest();
 							return;
 						}
-						held.bridge?.close();
-						chat.close();
+						shut(held);
 						if (chats.get(key) === held) chats.delete(key);
 					}, IDLE_MS);
 					held.idle.unref();
@@ -387,7 +380,7 @@ function provider(
 				choice: {
 					model: model.id,
 					effort: model.thinkingLevelMap?.[options?.reasoning ?? "off"] ?? undefined,
-					mode: remoteMode(launch.agent, launch.mode),
+					mode: launch.mode,
 				},
 				messages,
 				signal: options?.signal,
@@ -396,7 +389,6 @@ function provider(
 					steps.set(stepKey, step);
 					return stepKey;
 				},
-				plain: false,
 				learned: (size) => learn.get(launch.thing)?.(model.id, size),
 			};
 		});
@@ -412,9 +404,7 @@ function provider(
 }
 
 export function sessionScope(thing: string, at: { machine: string; folder: string }): string {
-	return `${thing}/${createHash("sha256")
-		.update(JSON.stringify([at.machine, at.folder]))
-		.digest("hex")}`;
+	return `${thing}/${hash("sha256", JSON.stringify([at.machine, at.folder]))}`;
 }
 
 type Asked = { readonly request: RequestId };

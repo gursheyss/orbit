@@ -22,9 +22,7 @@ import { acpPlugin } from "../plugin.ts";
 
 const Choice = obj({ value: str(), name: str() });
 
-export const ALLOW_ALL = "allow-all";
-
-export const NEVER_ASK: readonly string[] = [ALLOW_ALL, "bypassPermissions", "agent-full-access", "yolo"];
+export const NEVER_ASK: readonly string[] = ["allow-all", "bypassPermissions", "agent-full-access", "yolo"];
 
 export const DEFAULT_MODE: Readonly<Record<AgentName, string>> = {
 	claude: "default",
@@ -33,9 +31,6 @@ export const DEFAULT_MODE: Readonly<Record<AgentName, string>> = {
 	antigravity2: "default",
 	opencode: "build",
 };
-export function remoteMode(agent: AgentName, mode: string) {
-	return NEVER_ASK.includes(mode) || !mode ? DEFAULT_MODE[agent] : mode;
-}
 
 export const Profile = oneOf("first", "second");
 export const Gateway = obj({ baseUrl: str(), tokenEnv: str() });

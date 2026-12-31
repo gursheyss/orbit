@@ -1,5 +1,6 @@
 import type { SessionConfigOption, ToolCallContent, ToolCallUpdate } from "@agentclientprotocol/sdk/unstable";
 import { startOf } from "./long-text.ts";
+import { isRecord } from "./values.ts";
 import type { FileChange, Option, ToolKind } from "./types.ts";
 
 const TEXT_MAX = 200_000;
@@ -52,13 +53,12 @@ export const changesOf = (content: readonly ToolCallContent[]): FileChange[] =>
 
 export function detailOf(call: ToolCallUpdate): string {
 	const input = call.rawInput;
-	if (typeof input === "object" && input !== null && "command" in input) {
-		const { command } = input;
+	if (isRecord(input)) {
+		const { command, code } = input;
 		if (typeof command === "string") return command;
 		if (Array.isArray(command)) return command.join(" ");
+		if (typeof code === "string") return code;
 	}
-	if (typeof input === "object" && input !== null && "code" in input && typeof input.code === "string")
-		return input.code;
 	return textOf(call.content ?? []);
 }
 

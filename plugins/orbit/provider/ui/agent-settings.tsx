@@ -23,14 +23,13 @@ import { type CodingAgentId, CodingAgentKind } from "../contract.ts";
 import { AGENT_LABELS, AGENT_NAMES, AGENT_TITLES, COMMANDS } from "../../acp/agents.ts";
 import type { AgentName } from "../../acp/types.ts";
 import { messages } from "../../i18n/messages.ts";
-import { useModeName } from "./mode-picker.tsx";
 
 const AGENT = ["agent"] as const;
 const NONE: readonly AgentName[] = [];
 
-export type AddedAgent = { readonly thing: CodingAgentId; readonly agent: AgentName };
+type AddedAgent = { readonly thing: CodingAgentId; readonly agent: AgentName };
 
-export function useAdded(workspace: WorkspaceId): readonly AddedAgent[] | undefined {
+function useAdded(workspace: WorkspaceId): readonly AddedAgent[] | undefined {
 	const list = useThings(workspace, { kind: CodingAgentKind });
 	const rows = list.kind === "ready" ? list.rows : undefined;
 	const params = useMemo(() => (rows ?? []).map(({ thing }) => ({ workspace, thing })), [rows, workspace]);
@@ -64,8 +63,8 @@ export function AgentMake({ workspace, onState, blocked, prefill }: MakeProps<In
 		<div inert={blocked}>
 			<RowNote>{t("makeIntro")}</RowNote>
 			<RowNote>
-				For your personal, trusted workspace only. The agent can message other Pi sessions and start subagents
-				within your permissions. You can disable this bridge in the provider settings.
+				For your personal, trusted workspace only. The agent can run scripts with every Pi tool this chat may use,
+				including sessions, subagents and terminals. Turn off Pi tools in the provider settings to stop this.
 			</RowNote>
 			{agent === "opencode" && (
 				<RowNote>
@@ -130,7 +129,6 @@ export function AgentSettings({
 	const { t } = useMessages(messages);
 	const action = useAction(held);
 	const { agent, mode, modes, models, modelsRefreshedAt, balance, bridge, profiles } = held.data;
-	const nameOf = useModeName();
 	const configure = readOnly ? undefined : held.can.configure;
 	const manage = readOnly ? undefined : held.can.manage;
 	return (
@@ -164,7 +162,7 @@ export function AgentSettings({
 					/>
 				)}
 				<PickRow
-					label="Pi messaging & tools"
+					label="Pi tools"
 					presentation="dropdown"
 					value={bridge}
 					options={[
@@ -185,7 +183,7 @@ export function AgentSettings({
 								? undefined
 								: (next) => action.run((ctx) => configure.setMode({ mode: next }, ctx))
 						}
-						options={modes.map((one) => ({ value: one.value, label: nameOf(one) }))}
+						options={modes.map((one) => ({ value: one.value, label: one.name }))}
 						presentation="dropdown"
 						value={mode}
 					/>

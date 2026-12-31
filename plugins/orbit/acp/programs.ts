@@ -12,26 +12,13 @@ export type Program = { readonly file: string; readonly args: readonly string[];
 
 type Adapter = { readonly name: string; readonly version: string; readonly entry: string; readonly points: string };
 
-export const AGENTS: Readonly<Record<AgentName, { readonly adapter?: Adapter }>> = {
+const ADAPTERS: Partial<Readonly<Record<AgentName, Adapter>>> = {
 	claude: {
-		adapter: {
-			name: "@agentclientprotocol/claude-agent-acp",
-			version: "0.119.2",
-			entry: "dist/index.js",
-			points: "CLAUDE_CODE_EXECUTABLE",
-		},
+		name: "@agentclientprotocol/claude-agent-acp",
+		version: "0.119.2",
+		entry: "dist/index.js",
+		points: "CLAUDE_CODE_EXECUTABLE",
 	},
-	codex: {
-		adapter: {
-			name: "@agentclientprotocol/codex-acp",
-			version: "2.17.0",
-			entry: "dist/index.js",
-			points: "CODEX_PATH",
-		},
-	},
-	antigravity: {},
-	antigravity2: {},
-	opencode: {},
 };
 
 const KEPT = ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"] as const;
@@ -132,7 +119,7 @@ export function localEnvironment(dirs: string): Record<string, string> {
 }
 
 export async function programOf(agent: AgentName, dataDir: string): Promise<Program> {
-	const { adapter } = AGENTS[agent];
+	const adapter = ADAPTERS[agent];
 	const command = COMMANDS[agent];
 	const search = await searchPath();
 	const dirs = agent === "opencode" ? `${path.join(homedir(), ".opencode/bin")}:${search}` : search;

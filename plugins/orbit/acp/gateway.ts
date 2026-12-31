@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { isRecord } from "./values.ts";
 
 /** A trusted route prefix, not a request URL. Check the raw form before URL normalization. */
 export function gatewayBaseUrl(value: unknown, protocol: "responses" | "messages"): string {
@@ -43,10 +44,6 @@ export function gatewayTokenEnv(value: unknown): string {
 	return value;
 }
 
-function object(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export async function defaultSettings() {
 	let config: unknown;
 	try {
@@ -57,7 +54,7 @@ export async function defaultSettings() {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
 		throw new Error("Could not read gursh.orbit.json as JSON.");
 	}
-	if (!object(config)) throw new Error("Expected a JSON object in gursh.orbit.json.");
+	if (!isRecord(config)) throw new Error("Expected a JSON object in gursh.orbit.json.");
 	return config;
 }
 
@@ -65,7 +62,7 @@ export async function claudeGatewayEnv(native?: Record<string, unknown>): Promis
 	const config = native ?? (await defaultSettings());
 	if (!Object.hasOwn(config, "claude")) return {};
 	const { claude } = config;
-	if (!object(claude) || Object.keys(claude).some((key) => key !== "baseUrl" && key !== "tokenEnv")) {
+	if (!isRecord(claude) || Object.keys(claude).some((key) => key !== "baseUrl" && key !== "tokenEnv")) {
 		throw new Error("Expected claude: { baseUrl, tokenEnv } in gursh.orbit.json.");
 	}
 	const baseUrl = gatewayBaseUrl(claude.baseUrl, "messages");

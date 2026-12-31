@@ -7,12 +7,12 @@ import {
 	RequestSettled,
 	raiseAsAgents,
 	withRequestInvocation,
-	type CallToolResult,
 	type JsonObject,
 	type Tool,
 } from "@earendil-works/pi-roam/v1/worker";
-import { HANDOFF } from "../acp/handoff.ts";
+import { HANDOFF, type HandoffResult } from "../acp/handoff.ts";
 import { wordsOf } from "../acp/protocol-parse.ts";
+import { isRecord } from "../acp/values.ts";
 import { PermissionRequest } from "./contract.ts";
 import type { AgentName } from "../acp/types.ts";
 import type { Interaction } from "./checkpoints.ts";
@@ -51,9 +51,6 @@ const reads = new Set([
 	"folders.list",
 	"docks.list",
 ]);
-function isRecord(item: unknown): item is JsonObject {
-	return !!item && typeof item === "object" && !Array.isArray(item);
-}
 export function executorName(wire: string) {
 	if (!wire.startsWith("executor_")) return;
 	const key = wire.slice("executor_".length);
@@ -257,8 +254,8 @@ export class ExecutorReplies {
 				: `Read the next page using executor_more({key:"${key}",offset:${end}}); do not repeat the operation.`);
 		return { name: page.name, text: note + "\n" + page.text.slice(offset, end) };
 	}
-	result(name: string, args: JsonObject, raw: unknown): CallToolResult {
-		const failure = (text: string): CallToolResult => ({ isError: true, content: [{ type: "text", text }] });
+	result(name: string, args: JsonObject, raw: unknown): HandoffResult {
+		const failure = (text: string): HandoffResult => ({ isError: true, content: [{ type: "text", text }] });
 		if (!isRecord(raw) || !Array.isArray(raw.content))
 			return failure("Missing Executor result. Check the operation before retrying.");
 		const value = raw.structuredContent;

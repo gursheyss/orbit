@@ -2,7 +2,7 @@
 	"name": "@gursh/orbit",
 	"version": "0.1.0",
 	"private": true,
-	"description": "Use Claude Code and two independent Antigravity profiles in Pi chat, with native tools and session-scoped Pi messaging.",
+	"description": "Use OpenCode, Claude Code and two independent Antigravity profiles in Pi chat, with their native tools and Pi's own tools.",
 	"keywords": [
 		"acp",
 		"pi",

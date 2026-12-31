@@ -1,9 +1,9 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { JsonObject } from "@earendil-works/pi-roam/v1/worker";
 import { type Binding, callTool, listTools, startScript } from "./bridge-tools.ts";
-import { SCRIPT_TOOL, type Handoff } from "../acp/handoff.ts";
+import { SCRIPT_TOOL, type HandoffResult } from "../acp/handoff.ts";
+import { isRecord } from "../acp/values.ts";
 
 export type Bridge = {
 	readonly server: { type: "http"; name: string; url: string; headers: { name: string; value: string }[] };
@@ -23,12 +23,9 @@ type Id = number | string;
 type Turn = {
 	binding: Binding;
 	requests: Map<Id, AbortController>;
+	running: { script: number; executor: number };
 	deactivate(): void;
 };
-
-function object(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function validId(id: unknown): id is Id {
 	return typeof id === "string" ? id.length <= 256 : Number.isSafeInteger(id);
@@ -47,92 +44,113 @@ function failure(id: Id | null, code: number, message: string) {
 	return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
-function json(
-	res: ServerResponse,
-	message: { id: Id | null; jsonrpc: string; result?: unknown; error?: object },
-	status = 200,
-): void {
-	let body = JSON.stringify(message);
-	if (Buffer.byteLength(body) > RESPONSE_BYTES) {
-		body = JSON.stringify(failure(message.id, -32001, "Response too large. The call may have completed."));
-	}
+type Message = { id: Id | null; jsonrpc: string; result?: unknown; error?: object };
+
+function bounded(message: Message, max: number): string {
+	const body = JSON.stringify(message);
+	return Buffer.byteLength(body) > max
+		? JSON.stringify(
+				failure(message.id, -32001, "Response too large. The call may have completed: do not run it again."),
+			)
+		: body;
+}
+
+function json(res: ServerResponse, message: Message, status = 200): void {
+	const body = bounded(message, RESPONSE_BYTES);
 	res.writeHead(status, { "Content-Type": "application/json" }).end(body);
 }
 
-const STILL_RUNNING =
-	"Pi is still running this script, for example because it waits for the person. Do not run it again or repeat its actions. Finish your turn now, saying briefly what is pending: Pi sends you the result as soon as it is there.";
-
-async function hold(
-	call: Handoff,
-	id: Id,
-	token: unknown,
-	res: ServerResponse,
-	signal: AbortSignal,
-	holdMs: number,
-): Promise<void> {
-	const send = (message: object) => res.write(`data: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`);
+async function stream(res: ServerResponse, token: unknown, work: Promise<string>): Promise<void> {
+	const send = (body: string) => res.write(`data: ${body}\n\n`);
 	let progress = 0;
 	const beat = setInterval(() => {
 		res.write(": waiting\n\n");
 		if (validId(token))
-			send({ method: "notifications/progress", params: { progressToken: token, progress: ++progress } });
+			send(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					method: "notifications/progress",
+					params: { progressToken: token, progress: ++progress },
+				}),
+			);
 	}, BEAT_MS);
+	try {
+		res.writeHead(200, { "Content-Type": "text/event-stream" });
+		res.write(": open\n\n");
+		send(await work);
+		res.end();
+	} finally {
+		clearInterval(beat);
+	}
+}
+
+const STILL_RUNNING =
+	"Pi is still running this, for example because it waits for the person. Do not run it again or repeat its actions. Finish your turn now, saying briefly what is pending: Pi sends you the result as soon as it is there.";
+const ONE_KIND: HandoffResult = {
+	isError: true,
+	content: [
+		{ type: "text", text: "Not started. Scripts and Executor calls cannot overlap: wait for the other to finish." },
+	],
+};
+const LOST: HandoffResult = {
+	isError: true,
+	content: [{ type: "text", text: "Pi stopped this call. Check its outcome with the person before repeating it." }],
+};
+
+type Held = {
+	readonly work: Promise<HandoffResult | undefined>;
+	readonly none: Message;
+	readonly max: number;
+	readonly left: (late: boolean) => void;
+};
+
+async function hold(id: Id, { work, none, max, left }: Held, signal: AbortSignal, holdMs: number) {
 	let timer: NodeJS.Timeout | undefined;
 	const late = new Promise<"late">((resolve) => {
 		timer = setTimeout(() => resolve("late"), holdMs);
 	});
 	const ended = new Promise<"ended">((resolve) => {
-		const end = () => resolve("ended");
-		res.once("close", end);
-		signal.addEventListener("abort", end, { once: true });
-		if (res.destroyed || signal.aborted) end();
+		signal.addEventListener("abort", () => resolve("ended"), { once: true });
+		if (signal.aborted) resolve("ended");
 	});
 	try {
-		res.writeHead(200, { "Content-Type": "text/event-stream" });
-		res.write(": open\n\n");
-		const result = await Promise.race([call.result, late, ended]);
-		if (result === "ended") {
-			call.release(true);
-			res.end();
-			return;
-		}
-		if (result === "late") {
-			call.release(false);
-			send({ id, result: { content: [{ type: "text", text: STILL_RUNNING }] } });
-		} else if (!result) send(failure(id, -32800, "Cancelled"));
-		else if (Buffer.byteLength(JSON.stringify(result)) > SCRIPT_RESPONSE_BYTES)
-			send(failure(id, -32001, "Response too large. The script completed; do not run it again."));
-		else send({ id, result });
-		res.end();
+		const result = await Promise.race([work, late, ended]);
+		if (result === "late" || result === "ended") left(result === "late");
+		if (result === "ended") return JSON.stringify(failure(id, -32800, "Cancelled"));
+		if (!result) return JSON.stringify(none);
+		const said = result === "late" ? { content: [{ type: "text", text: STILL_RUNNING }] } : result;
+		return bounded({ jsonrpc: "2.0", id, result: said }, max);
+	} catch {
+		return JSON.stringify(failure(id, -32603, "Pi tool failure"));
 	} finally {
-		clearInterval(beat);
 		clearTimeout(timer);
 	}
 }
 
 async function rpc(turn: Turn, data: unknown, res: ServerResponse, holdMs: number): Promise<void> {
-	if (!object(data) || data.jsonrpc !== "2.0" || typeof data.method !== "string" || !safe(data)) {
+	if (!isRecord(data) || data.jsonrpc !== "2.0" || typeof data.method !== "string" || !safe(data)) {
 		return json(res, failure(null, -32600, "Invalid request"), 400);
 	}
 	const { method, id, params = {} } = data;
 	if (id === undefined) {
 		// A notification cannot invoke a tool, even if the method and arguments are valid.
-		if (method === "notifications/cancelled" && object(params) && validId(params.requestId)) {
+		if (method === "notifications/cancelled" && isRecord(params) && validId(params.requestId)) {
 			turn.requests.get(params.requestId)?.abort();
 		}
 		res.writeHead(202).end();
 		return;
 	}
 	if (!validId(id) || turn.requests.has(id)) return json(res, failure(null, -32600, "Invalid request id"), 400);
-	const invalid = () => json(res, failure(id, -32602, "Invalid parameters or unavailable tool"));
-	if (!object(params)) return invalid();
+	const unavailable = failure(id, -32602, "Invalid parameters or unavailable tool");
+	const invalid = () => json(res, unavailable);
+	if (!isRecord(params)) return invalid();
 	if (turn.requests.size >= 8) return json(res, failure(id, -32000, "Bridge busy"), 429);
 
 	const controller = new AbortController();
 	const cancel = () => controller.abort();
 	res.once("close", cancel);
 	turn.requests.set(id, controller);
-	const signal = AbortSignal.any([turn.binding.signal, controller.signal, AbortSignal.timeout(10 * 60_000)]);
+	const signal = AbortSignal.any([turn.binding.signal, controller.signal]);
 	const binding = { ...turn.binding, signal };
 	try {
 		let result: unknown;
@@ -155,17 +173,40 @@ async function rpc(turn: Turn, data: unknown, res: ServerResponse, holdMs: numbe
 				break;
 			case "tools/call": {
 				const { name, arguments: args = {} } = params;
-				if (typeof name !== "string" || !object(args)) return invalid();
-				if (name === SCRIPT_TOOL) {
-					const meta = object(params._meta) ? params._meta : {};
+				if (typeof name !== "string" || !isRecord(args)) return invalid();
+				const meta = isRecord(params._meta) ? params._meta : {};
+				const { running } = turn;
+				const kind = name === SCRIPT_TOOL ? "script" : "executor";
+				if (running[kind === "script" ? "executor" : "script"]) {
+					result = ONE_KIND;
+					break;
+				}
+				let held: Held;
+				if (kind === "script") {
 					const origin = meta["claudecode/toolUseId"];
 					const call = await startScript(binding, args, typeof origin === "string" ? origin : undefined);
 					if (!call) return invalid();
-					return await hold(call, id, meta.progressToken, res, controller.signal, holdMs);
+					const none = failure(id, -32800, "Cancelled");
+					const left = (late: boolean) => call.release(!late);
+					held = { work: call.result, none, max: SCRIPT_RESPONSE_BYTES, left };
+				} else {
+					const work = callTool(binding, name, args);
+					const left = (late: boolean) => {
+						const outcome = work.then(
+							(result) => result ?? LOST,
+							() => LOST,
+						);
+						if (late) binding.defer?.(`${name} ${JSON.stringify(args)}`, outcome);
+					};
+					held = { work, none: unavailable, max: RESPONSE_BYTES, left };
 				}
-				result = await callTool(binding, name, args);
-				if (!result) return invalid();
-				break;
+				running[kind]++;
+				const over = () => {
+					running[kind]--;
+				};
+				held.work.then(over, over);
+				const until = kind === "script" ? controller.signal : signal;
+				return await stream(res, meta.progressToken, hold(id, held, until, holdMs));
 			}
 			default:
 				return json(res, failure(id, -32601, "Method not found"));
@@ -181,12 +222,13 @@ async function rpc(turn: Turn, data: unknown, res: ServerResponse, holdMs: numbe
 	}
 }
 
-/** One streamable HTTP endpoint for one local ACP chat. No browser clients, redirects, SSE or shared port. */
+/** One streamable HTTP endpoint for one local ACP chat. No browser clients, redirects or shared port. */
 export async function createBridge({ holdMs = HOLD_MS } = {}): Promise<Bridge> {
 	const authorization = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
 	let authority: string;
 	let active: Turn | undefined;
 	const requests: Turn["requests"] = new Map();
+	const running: Turn["running"] = { script: 0, executor: 0 };
 	let pinned: Pick<Binding, "durable" | "conversation"> | undefined;
 	let closed = false;
 
@@ -267,6 +309,7 @@ export async function createBridge({ holdMs = HOLD_MS } = {}): Promise<Bridge> {
 			const turn: Turn = {
 				binding: { ...binding, signal: controller.signal },
 				requests,
+				running,
 				deactivate() {
 					if (active !== turn) return;
 					active = undefined;

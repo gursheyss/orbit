@@ -59,7 +59,7 @@ it(
 		t.after(hosted.close);
 		const me = await owner(server, context);
 		const by = { kind: "person", person: me.person } as const;
-		const { session, workspace, serverId } = await server.host.root(async (ctx) => {
+		const { session, workspace, serverId, thing } = await server.host.root(async (ctx) => {
 			const things = await ctx.get(Things, {});
 			const root = await things.pi({}, ctx);
 			const { workspace } = await makeWorkspace(
@@ -91,7 +91,7 @@ it(
 				},
 				ctx,
 			);
-			return { session: sessionOf(chat.workspace), workspace, serverId };
+			return { session: sessionOf(chat.workspace), workspace, serverId, thing };
 		}, context);
 		let connection = await server.client(me, context);
 		const connected = () =>
@@ -101,7 +101,7 @@ it(
 			}, context);
 		await connected();
 		let heard = -1;
-		async function submit(input: string) {
+		async function send(input: string) {
 			await connection.root(async (ctx) => {
 				const things = await ctx.get(ThingsList, { workspace: session, kind: AgentKind.name, from: "" });
 				const [row] = (await until(things.list, (l) => l.rows.length > 0, within("agent", ctx))).rows;
@@ -110,6 +110,9 @@ it(
 				const feed = await ctx.get(AgentConversation, { session, conversation });
 				await withTicks(feed, "send")!.submit({ parts: [input], whenBusy: "steer", requestId: uuidv7() }, ctx);
 			}, context);
+		}
+		async function submit(input: string) {
+			await send(input);
 			for (let n = 0; n < 200; n++) {
 				if (
 					(await readFile(log, "utf8"))
@@ -149,6 +152,18 @@ it(
 				assert.fail(`${input}: ${seen}`);
 			}, context);
 		}
+		const answerFirst = (expected: RegExp, answer: { text: string } | { choice: string }) =>
+			connection.root(async (ctx) => {
+				const inbox = await ctx.get(RequestInbox, {});
+				let row = (await inbox.actionablePage({ limit: 5 }, ctx)).rows[0];
+				for (let n = 0; !row && n < 60; n++) {
+					await delay(50);
+					row = (await inbox.actionablePage({ limit: 5 }, ctx)).rows[0];
+				}
+				assert.match(JSON.stringify(row?.input), expected);
+				const card = await ctx.get(Request, { request: row!.request });
+				await withTicks(card, "respond")!.answer({ answer }, ctx);
+			}, context);
 		const prompts = async () => (await readFile(log, "utf8")).trim().split("\n").length;
 
 		const listed = await ask("TOOLS", /Namespaces for api/);
@@ -178,17 +193,7 @@ return { widget, ok: JSON.stringify(read).includes("Hi") };`,
 			'RUN return await tools.pi__things__workspace__ask({ question: "Which one?", choices: ["Teal", "Plum"] })',
 			/answer/,
 		);
-		await connection.root(async (ctx) => {
-			const inbox = await ctx.get(RequestInbox, {});
-			let row = (await inbox.actionablePage({ limit: 5 }, ctx)).rows[0];
-			for (let n = 0; !row && n < 60; n++) {
-				await delay(50);
-				row = (await inbox.actionablePage({ limit: 5 }, ctx)).rows[0];
-			}
-			assert.match(JSON.stringify(row?.input), /Which one\?/);
-			const card = await ctx.get(Request, { request: row!.request });
-			await withTicks(card, "respond")!.answer({ answer: { text: "Plum" } }, ctx);
-		}, context);
+		await answerFirst(/Which one\?/, { text: "Plum" });
 		await ask(null, /heard .*Plum/);
 
 		const slow = (name: string) =>
@@ -198,9 +203,26 @@ return ["slow result ${name}", child];`;
 		await submit(slow("late"));
 		await delay(4_500);
 		await writeFile(join(dir, "late"), "");
-		const late = await ask(null, /Pi finished the pi_codemode script/);
+		const late = await ask(null, /Pi finished successfully/);
 		assert.match(late, /still running/);
 		assert.match(late, /slow result late.*child finished/s);
+
+		await writeFile(join(server.dataDir, "gursh.orbit.json"), JSON.stringify({ executorServer: serverId }));
+		await connection.root(async (ctx) => {
+			const provider = await ctx.get(CodingAgentKind.contract, { workspace, thing });
+			await until(provider.executorServer, (value) => value === serverId, within("pin", ctx));
+		}, context);
+		assert.match(
+			await ask("EXECUTOR threads.list", /second page: |"error/),
+			/second page: Executor result: characters/,
+		);
+		await send("EXECUTOR threads.rename");
+		await delay(5_000);
+		assert.deepEqual(hosted.calls, ["threads.list"]);
+		await answerFirst(/threads\.rename/, { choice: "once" });
+		const approved = await ask(null, /Pi finished/);
+		assert.match(approved, /still running.*Pi finished successfully.*confirmed/s);
+		assert.deepEqual(hosted.calls, ["threads.list", "threads.rename"]);
 
 		const before = await prompts();
 		await submit(slow("restart"));
