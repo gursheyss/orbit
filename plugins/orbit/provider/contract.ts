@@ -4,6 +4,7 @@ import {
 	editor,
 	EpochMs,
 	type IdOf,
+	map,
 	method,
 	num,
 	obj,
@@ -12,6 +13,7 @@ import {
 	participant,
 	type Static,
 	str,
+	unknown,
 	viewer,
 } from "@earendil-works/pi-roam/v1";
 import { ModelProvider, type ProviderTypeId } from "@earendil-works/pi-roam/v1/providers";
@@ -121,6 +123,8 @@ export const IMAGE_TOOL = "orbit_agent_image";
 export const STEP_TOOL = "orbit_agent_step";
 export const StepArgs = obj({ step: str(), title: str(), kind: ToolKind });
 export type StepArgs = Static<typeof StepArgs>;
+export const EXECUTOR_TOOL = "orbit_agent_executor";
+export const ExecutorArgs = obj({ title: str(), tool: str(), input: map(unknown()) });
 export const StepDetails = obj({ changes: arr(FileChange) });
 
 const PermissionInput = obj({

@@ -1,8 +1,8 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { type Binding, callTool, listTools, startScript } from "./bridge-tools.ts";
-import { SCRIPT_TOOL, type HandoffResult } from "../acp/handoff.ts";
+import { type Binding, listTools, startCall } from "./bridge-tools.ts";
+import { Handoff } from "../acp/handoff.ts";
 import { isRecord } from "../acp/values.ts";
 
 export type Bridge = {
@@ -13,7 +13,7 @@ export type Bridge = {
 
 const HOST = "127.0.0.1";
 const REQUEST_BYTES = 1024 * 1024;
-const SCRIPT_RESPONSE_BYTES = 16 * 1024 * 1024;
+const HANDOFF_RESPONSE_BYTES = 16 * 1024 * 1024;
 const HOLD_MS = 150_000;
 const BEAT_MS = 10_000;
 const RESPONSE_BYTES = 256 * 1024;
@@ -23,7 +23,6 @@ type Id = number | string;
 type Turn = {
 	binding: Binding;
 	requests: Map<Id, AbortController>;
-	running: { script: number; executor: number };
 	deactivate(): void;
 };
 
@@ -86,25 +85,8 @@ async function stream(res: ServerResponse, token: unknown, work: Promise<string>
 
 const STILL_RUNNING =
 	"Pi is still running this, for example because it waits for the person. Do not run it again or repeat its actions. Finish your turn now, saying briefly what is pending: Pi sends you the result as soon as it is there.";
-const ONE_KIND: HandoffResult = {
-	isError: true,
-	content: [
-		{ type: "text", text: "Not started. Scripts and Executor calls cannot overlap: wait for the other to finish." },
-	],
-};
-const LOST: HandoffResult = {
-	isError: true,
-	content: [{ type: "text", text: "Pi stopped this call. Check its outcome with the person before repeating it." }],
-};
 
-type Held = {
-	readonly work: Promise<HandoffResult | undefined>;
-	readonly none: Message;
-	readonly max: number;
-	readonly left: (late: boolean) => void;
-};
-
-async function hold(id: Id, { work, none, max, left }: Held, signal: AbortSignal, holdMs: number) {
+async function hold(id: Id, call: Handoff, signal: AbortSignal, holdMs: number) {
 	let timer: NodeJS.Timeout | undefined;
 	const late = new Promise<"late">((resolve) => {
 		timer = setTimeout(() => resolve("late"), holdMs);
@@ -114,12 +96,11 @@ async function hold(id: Id, { work, none, max, left }: Held, signal: AbortSignal
 		if (signal.aborted) resolve("ended");
 	});
 	try {
-		const result = await Promise.race([work, late, ended]);
-		if (result === "late" || result === "ended") left(result === "late");
-		if (result === "ended") return JSON.stringify(failure(id, -32800, "Cancelled"));
-		if (!result) return JSON.stringify(none);
+		const result = await Promise.race([call.result, late, ended]);
+		if (result === "late" || result === "ended") call.release(result === "ended");
+		if (result === "ended" || !result) return JSON.stringify(failure(id, -32800, "Cancelled"));
 		const said = result === "late" ? { content: [{ type: "text", text: STILL_RUNNING }] } : result;
-		return bounded({ jsonrpc: "2.0", id, result: said }, max);
+		return bounded({ jsonrpc: "2.0", id, result: said }, HANDOFF_RESPONSE_BYTES);
 	} catch {
 		return JSON.stringify(failure(id, -32603, "Pi tool failure"));
 	} finally {
@@ -141,8 +122,7 @@ async function rpc(turn: Turn, data: unknown, res: ServerResponse, holdMs: numbe
 		return;
 	}
 	if (!validId(id) || turn.requests.has(id)) return json(res, failure(null, -32600, "Invalid request id"), 400);
-	const unavailable = failure(id, -32602, "Invalid parameters or unavailable tool");
-	const invalid = () => json(res, unavailable);
+	const invalid = () => json(res, failure(id, -32602, "Invalid parameters or unavailable tool"));
 	if (!isRecord(params)) return invalid();
 	if (turn.requests.size >= 8) return json(res, failure(id, -32000, "Bridge busy"), 429);
 
@@ -175,38 +155,15 @@ async function rpc(turn: Turn, data: unknown, res: ServerResponse, holdMs: numbe
 				const { name, arguments: args = {} } = params;
 				if (typeof name !== "string" || !isRecord(args)) return invalid();
 				const meta = isRecord(params._meta) ? params._meta : {};
-				const { running } = turn;
-				const kind = name === SCRIPT_TOOL ? "script" : "executor";
-				if (running[kind === "script" ? "executor" : "script"]) {
-					result = ONE_KIND;
-					break;
+				const origin = meta["claudecode/toolUseId"];
+				const call = await startCall(binding, name, args, typeof origin === "string" ? origin : undefined);
+				if (!call) return invalid();
+				if (call instanceof Handoff) {
+					const answer = hold(id, call, controller.signal, holdMs);
+					return await stream(res, meta.progressToken, answer);
 				}
-				let held: Held;
-				if (kind === "script") {
-					const origin = meta["claudecode/toolUseId"];
-					const call = await startScript(binding, args, typeof origin === "string" ? origin : undefined);
-					if (!call) return invalid();
-					const none = failure(id, -32800, "Cancelled");
-					const left = (late: boolean) => call.release(!late);
-					held = { work: call.result, none, max: SCRIPT_RESPONSE_BYTES, left };
-				} else {
-					const work = callTool(binding, name, args);
-					const left = (late: boolean) => {
-						const outcome = work.then(
-							(result) => result ?? LOST,
-							() => LOST,
-						);
-						if (late) binding.defer?.(`${name} ${JSON.stringify(args)}`, outcome);
-					};
-					held = { work, none: unavailable, max: RESPONSE_BYTES, left };
-				}
-				running[kind]++;
-				const over = () => {
-					running[kind]--;
-				};
-				held.work.then(over, over);
-				const until = kind === "script" ? controller.signal : signal;
-				return await stream(res, meta.progressToken, hold(id, held, until, holdMs));
+				result = call;
+				break;
 			}
 			default:
 				return json(res, failure(id, -32601, "Method not found"));
@@ -228,7 +185,6 @@ export async function createBridge({ holdMs = HOLD_MS } = {}): Promise<Bridge> {
 	let authority: string;
 	let active: Turn | undefined;
 	const requests: Turn["requests"] = new Map();
-	const running: Turn["running"] = { script: 0, executor: 0 };
 	let pinned: Pick<Binding, "durable" | "conversation"> | undefined;
 	let closed = false;
 
@@ -309,7 +265,6 @@ export async function createBridge({ holdMs = HOLD_MS } = {}): Promise<Bridge> {
 			const turn: Turn = {
 				binding: { ...binding, signal: controller.signal },
 				requests,
-				running,
 				deactivate() {
 					if (active !== turn) return;
 					active = undefined;

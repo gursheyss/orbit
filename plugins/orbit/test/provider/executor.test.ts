@@ -111,7 +111,6 @@ it("uses byte-bounded, lossless pages scoped to a turn without re-executing or l
 	}
 	assert.equal(result, JSON.stringify(raw));
 	const next = new ExecutorReplies(server);
-	assert.notEqual(next.parent, ex.parent);
 	assert.equal(next.page(key, 0), undefined);
 	const error = ex.result(
 		name,

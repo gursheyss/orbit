@@ -29,6 +29,18 @@ function label(call: CardCall): Label {
 		: { kind: KINDS[args?.kind ?? "other"], verb: messages.message("running", title), object: title };
 }
 
+function executorLabel({ args }: CardCall): Label {
+	const title = args.kind === "object" ? args.value.title : undefined;
+	return typeof title === "string" && title
+		? { kind: "tool", verb: messages.message("running", title), object: title }
+		: { kind: "tool", verb: messages.message("step") };
+}
+
+export const executorCard: ToolCard = {
+	describe: executorLabel,
+	summary: (count, place) => ({ message: messages.message("usedExecutor", count, place), count }),
+};
+
 export const stepCard: ToolCard = {
 	describe: label,
 	summary: (count, place) => ({ message: messages.message("used", count, place), count }),

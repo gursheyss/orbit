@@ -371,13 +371,21 @@ it(
 			for (const provider of [openCode, other, thing])
 				await withTicks(place, "hide")!.hideThing({ thing: provider, shown: false }, ctx);
 		}, context);
-		await check(1, null, " / denied");
 		await connection.root(async (ctx) => {
+			const things = await ctx.get(ThingsList, { workspace: sessions[1], kind: AgentKind.name, from: "" });
+			const [row] = (await until(things.list, (l) => l.rows.length > 0, within("agent", ctx))).rows;
+			const agent = await ctx.get(AgentKind.contract, { workspace: sessions[1], thing: idOf(AgentKind, row!)! });
+			const conversation = (await until(agent.main, (k) => k !== null, within("main", ctx)))!;
+			const feed = await ctx.get(AgentConversation, { session: sessions[1], conversation });
+			const ended = await until(
+				withTicks(feed, "read")!.view,
+				(v) => JSON.stringify(v ?? null).includes('"no_model"'),
+				within("Pi reports the missing provider", ctx),
+			);
+			assert.match(JSON.stringify(ended), /Pi denied or could not complete the Executor call/);
 			const inbox = await ctx.get(RequestInbox, {});
-			if ((await inbox.actionablePage({ limit: 5 }, ctx)).rows.some((row) => row.request === parked)) {
-				const stale = await ctx.get(Request, { request: parked });
-				await withTicks(stale, "respond")!.answer({ answer: { choice: "once" } }, ctx);
-			}
+			const { rows } = await inbox.actionablePage({ limit: 5 }, ctx);
+			assert.ok(!rows.some((item) => item.request === parked), "the refused call's question is withdrawn");
 		}, context);
 		await Promise.all([check(0, "Executor write", " / denied"), approve("once", true)]);
 		await check(0, "Executor read", " / unavailable");

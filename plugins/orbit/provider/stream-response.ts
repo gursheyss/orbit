@@ -2,8 +2,8 @@ import type { ContentBlock } from "@agentclientprotocol/sdk";
 import {
 	type AssistantMessage,
 	type AssistantMessageEventStream,
-	CODEMODE_TOOL_NAME,
 	createAssistantMessageEventStream,
+	type JsonObject,
 	type Message,
 	type Model,
 	type Api,
@@ -156,7 +156,6 @@ async function answer(turn: Turn, message: AssistantMessage, stream: AssistantMe
 			}
 			if (event.denied && wordsIn(message).trim() === "")
 				part.say("text", "A permission request was denied. The agent returned no final message.");
-			await Promise.race([chat.lateReady(), stopped]);
 			const late = chat.takeLate();
 			if (chat.waiting || late.length) {
 				const blocks = [...late, ...(chat.waiting?.blocks ?? [])];
@@ -256,7 +255,7 @@ function contentOf(message: Extract<Message, { role: "toolResult" }>): HandoffCo
 				? [{ type: "image", data: part.data, mimeType: part.mimeType }]
 				: [],
 	);
-	return content.length ? content : [{ type: "text", text: "Done. The script returned nothing." }];
+	return content.length ? content : [{ type: "text", text: "Done. Pi returned nothing." }];
 }
 
 function onlyScripts(messages: readonly Message[]): boolean {
@@ -417,9 +416,9 @@ function partsOf(message: AssistantMessage, stream: AssistantMessageEventStream)
 			const type = kind === "text" ? "text_delta" : "thinking_delta";
 			stream.push({ type, contentIndex: at(), delta, partial: message });
 		},
-		handOff({ id, code }: Handoff) {
+		handOff({ id, call }: Handoff) {
 			close();
-			const toolCall = { type: "toolCall" as const, id, name: CODEMODE_TOOL_NAME, arguments: { code } };
+			const toolCall = { type: "toolCall" as const, id, name: call.tool, arguments: call.args as JsonObject };
 			message.content.push(toolCall);
 			stream.push({ type: "toolcall_start", contentIndex: at(), partial: message });
 			stream.push({ type: "toolcall_end", contentIndex: at(), toolCall, partial: message });

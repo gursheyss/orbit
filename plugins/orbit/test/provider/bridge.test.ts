@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { request } from "node:http";
 import { it, type TestContext } from "node:test";
 import { arr, BACKGROUND_CONTEXT as ctx, obj, str, untilAborted } from "@earendil-works/pi-roam/v1";
@@ -14,16 +15,19 @@ import {
 	GenerationTask,
 	Harness,
 	hook,
+	type JsonObject,
 	McpClient,
 	MemoryStorage,
 	StreamableHttpTransport,
 	type TaskId,
 	ToolTask,
+	type TranscriptContext,
 } from "@earendil-works/pi-roam/v1/worker";
+import { EXECUTOR_TOOL } from "../../provider/contract.ts";
 import { type Bridge, createBridge } from "../../provider/bridge.ts";
-import { Handoff, type HandoffResult } from "../../acp/handoff.ts";
+import { EXECUTOR_HANDOFF, Handoff } from "../../acp/handoff.ts";
 import type { Binding } from "../../provider/bridge-tools.ts";
-import { ExecutorReplies } from "../../provider/executor.ts";
+import { executorCall, ExecutorReplies } from "../../provider/executor.ts";
 import { answerOf } from "../fixtures/mcp.ts";
 
 const READ = "mcp__executor__capy";
@@ -61,13 +65,15 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 	const registry = createRegistry();
 	const controller = new AbortController();
 	const ready = Promise.withResolvers<TaskId>();
-	const next = Promise.withResolvers<TaskId>();
 	const step = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const started = Promise.withResolvers<TaskId>();
 	const slow = Promise.withResolvers<void>();
 	const seen: string[] = [];
-	const parents: (TaskId | undefined)[] = [];
+	const parents: (string | undefined)[] = [];
+	const handed = new Map<string, Handoff>();
+	const queue: Handoff[] = [];
+	let queued = Promise.withResolvers<void>();
 	const anchor = defineTask<null, { phase: "idle" }, null>({
 		name: "test.anchor",
 		version: 1,
@@ -95,7 +101,10 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 					started.resolve(api.taskId);
 					await untilAborted(context);
 				}
-				if (doc === "slow") await slow.promise;
+				if (doc === "slow") {
+					started.resolve(api.taskId);
+					await slow.promise;
+				}
 				return {
 					structuredOutput: {
 						content: [],
@@ -106,12 +115,15 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 			},
 		}),
 	);
-	let requests = 0;
 	registry.install({
 		name: "test.bridge",
 		tasks: [anchor],
 		tools: [
 			read,
+			executorCall((_conversation, _provider, id) => {
+				const call = handed.get(id);
+				return call && { replies: executor, cancelled: call.cancelled };
+			}),
 			...[CODEMODE_TOOL_NAME, PRIVATE, SEND, "bash"].map((name) =>
 				hosted(
 					defineTool({
@@ -139,13 +151,13 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 		hooks: [
 			hook(GenerationTask, {
 				beforeRequest: (_, api) => {
-					(requests++ === 0 ? ready : next).resolve(api.taskId);
+					ready.resolve(api.taskId);
 					return undefined;
 				},
 			}),
 			hook(ToolTask, {
 				beforeTool: (invocation) => {
-					if (invocation.name === READ) parents.push(invocation.parent?.taskId);
+					if (invocation.name === READ) parents.push(invocation.parent?.callId);
 					return invocation.arguments.doc === "blocked" ? { block: "internal denial" } : undefined;
 				},
 			}),
@@ -170,29 +182,43 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 	}
 	if (mode === "step")
 		fake.appendResponses([fauxAssistantMessage(fauxToolCall("step", {}), { stopReason: "toolUse" })]);
-	fake.appendResponses([
-		async () => {
-			await finish.promise;
-			return fauxAssistantMessage("done");
-		},
-	]);
+	const respond = async (context: TranscriptContext) => {
+		fake.appendResponses([respond]);
+		for (const message of context.messages) {
+			const call = message.role === "toolResult" ? handed.get(message.toolCallId) : undefined;
+			if (!call || message.role !== "toolResult") continue;
+			handed.delete(call.id);
+			const content = message.content.flatMap((part) => (part.type === "text" ? [part] : []));
+			call.settle({ content, ...(message.isError ? { isError: true as const } : {}) });
+		}
+		if (!queue.length) await Promise.race([finish.promise, queued.promise]);
+		queued = Promise.withResolvers<void>();
+		const calls = queue.splice(0).map(({ id, call }) => fauxToolCall(call.tool, call.args as JsonObject, { id }));
+		return calls.length ? fauxAssistantMessage(calls, { stopReason: "toolUse" }) : fauxAssistantMessage("done");
+	};
+	fake.appendResponses([respond]);
 	const submission = await conversation.submit({ type: "input", content: "test" }, ctx);
-	const parent = await ready.promise;
+	await ready.promise;
 	const scripts: string[] = [];
-	const deferred: { request: string; result: Promise<HandoffResult> }[] = [];
+	const executor = new ExecutorReplies(PIN);
 	const binding: Binding = {
 		durable,
-		parent,
 		conversation: conversation.id,
 		signal: controller.signal,
-		executor: new ExecutorReplies(PIN),
-		handOff: (code) => {
-			scripts.push(code);
-			const call = new Handoff("test", code);
-			if (code === "return 1") call.settle({ content: [{ type: "text", text: "one" }] });
+		executor,
+		handOff: (given) => {
+			const call = new Handoff(randomUUID(), given);
+			if (given.tool === CODEMODE_TOOL_NAME) {
+				scripts.push(String(given.args.code));
+				if (given.args.code === "return 1") call.settle({ content: [{ type: "text", text: "one" }] });
+				return call;
+			}
+			call.send(false);
+			handed.set(call.id, call);
+			queue.push(call);
+			queued.resolve();
 			return call;
 		},
-		defer: (request, result) => deferred.push({ request, result }),
 	};
 	const deactivate = bridge.activate(binding);
 	if (mode === "step") await step.promise;
@@ -208,12 +234,11 @@ async function fixture(t: TestContext, mode: "main" | "subagent" | "step" = "mai
 		parents,
 		started,
 		release,
-		next,
 		finish,
 		submission,
 		scripts,
-		deferred,
 		slow,
+		handed,
 	};
 }
 
@@ -284,7 +309,8 @@ it("calls a native nested task via Pi's MCP client, honoring validation, hooks a
 	const result = await client.callTool(WIRE, { doc: "intro" });
 	const expected = { doc: "intro", caller: "tools", conversation: String(conversation.id) };
 	assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(expected) }]);
-	assert.deepEqual(parents, [binding.parent]);
+	assert.equal(parents.length, 1);
+	assert.ok(parents[0]?.startsWith(EXECUTOR_HANDOFF));
 	assert.equal((await client.callTool(WIRE, {})).isError, true);
 	const blocked = await client.callTool(WIRE, { doc: "blocked" });
 	assert.equal(blocked.isError, true);
@@ -307,7 +333,7 @@ it("calls a native nested task via Pi's MCP client, honoring validation, hooks a
 	const roles = (await conversation.context(ctx)).messages.map(({ role }) => role);
 	assert.deepEqual(
 		roles.filter((role) => role !== "system"),
-		["user", "assistant"],
+		["user", ...Array(3).fill(["assistant", "toolResult"]).flat(), "assistant"],
 	);
 });
 
@@ -325,22 +351,22 @@ it("rejects main-only calls in a task-owned conversation even with inherited too
 	assert.deepEqual(seen, []);
 });
 
-it("keeps the bridge on during an ACP step and rebinds only when the next generation takes over", async (t) => {
-	const { bridge, binding, deactivate, release, next, parents, finish, submission, seen } = await fixture(t, "step");
-	assert.equal((await binding.durable.getTask(binding.parent, ctx))?.state.status, "waiting");
-	await post(bridge, call(WIRE, { doc: "during-step" }));
+it("runs an Executor call as Pi's nested call and refuses it once the run is over", async (t) => {
+	const { bridge, conversation, release, parents, finish, submission, seen } = await fixture(t, "step");
+	const waiting = post(bridge, call(WIRE, { doc: "during-step" }));
 	release.resolve();
-	const parent = await next.promise;
-	assert.notEqual(parent, binding.parent);
-	assert.match(await (await post(bridge, call(WIRE, { doc: "stale" }))).text(), /-32602/);
-	bridge.activate({ ...binding, parent });
-	deactivate(); // an old disposer must not affect the new turn
+	assert.match(await (await waiting).text(), /during-step/);
 	await post(bridge, call(WIRE, { doc: "after-step" }));
-	assert.deepEqual(parents, [binding.parent, parent]);
+	assert.ok(parents.every((id) => id?.startsWith(EXECUTOR_HANDOFF)));
 	finish.resolve();
 	await submission.wait(ctx);
 	assert.match(await (await post(bridge, call(WIRE, { doc: "over" }))).text(), /-32602/);
 	assert.deepEqual(seen, ["during-step", "after-step"]);
+	const rounds = (await conversation.context(ctx)).messages.filter(({ role }) => role === "toolResult");
+	assert.deepEqual(
+		rounds.map((message) => message.role === "toolResult" && message.toolName),
+		["step", EXECUTOR_TOOL, EXECUTOR_TOOL],
+	);
 });
 
 it("ignores tool notifications and cancels the native task, not only the HTTP wait", async (t) => {
@@ -355,20 +381,20 @@ it("ignores tool notifications and cancels the native task, not only the HTTP wa
 	assert.equal((await binding.durable.waitForTask(child, ctx)).state.outcome.status, "aborted");
 });
 
-it("passes on an Executor result that outlives the hold, and never overlaps it with a script", async (t) => {
-	const { bridge, deferred, slow, scripts, seen } = await fixture(t, "main", 100);
-	const late = await answerOf(await post(bridge, call(WIRE, { doc: "slow" }, 7)), 7);
-	assert.match(JSON.stringify(late), /still running/);
+it("answers in time while Pi goes on, and lets a script run beside a waiting Executor call", async (t) => {
+	const { bridge, handed, slow, started, scripts, seen } = await fixture(t, "main", 400);
+	const waiting = post(bridge, call(WIRE, { doc: "slow" }, 7));
+	await started.promise;
+	const [pending] = handed.values();
 	const other = await answerOf(await post(bridge, call("pi_codemode", { code: "return 1" }, 8)), 8);
-	assert.match(JSON.stringify(other), /Not started/);
-	assert.deepEqual(scripts, []);
+	assert.match(JSON.stringify(other), /one/);
+	assert.deepEqual(scripts, ["return 1"]);
+	const listed = await post(bridge, { ...ping, method: "tools/list" });
+	assert.match(await listed.text(), /executor_more/);
+	assert.match(JSON.stringify(await answerOf(await waiting, 7)), /still running/);
 	slow.resolve();
-	assert.equal(deferred.length, 1);
-	assert.match(deferred[0].request, /executor_capy.*slow/);
-	assert.match(JSON.stringify(await deferred[0].result), /slow/);
+	assert.match(JSON.stringify(await pending!.result), /slow/);
 	assert.deepEqual(seen, ["slow"]);
-	const after = await answerOf(await post(bridge, call("pi_codemode", { code: "return 1" }, 9)), 9);
-	assert.match(JSON.stringify(after), /one/);
 });
 
 it("aborts the child task if the HTTP client goes away", async (t) => {
@@ -387,15 +413,12 @@ it("aborts the child task if the HTTP client goes away", async (t) => {
 });
 
 it("fails closed on deactivation, abort and close", async (t) => {
-	const { bridge, binding, deactivate, controller, started } = await fixture(t);
+	const { bridge, binding, deactivate, controller } = await fixture(t);
 	deactivate();
 	assert.equal((await post(bridge, ping)).status, 403);
 	bridge.activate(binding);
-	const waiting = post(bridge, call(WIRE, { doc: "wait" }));
-	const child = await started.promise;
 	controller.abort();
-	assert.match(await (await waiting).text(), /Cancelled/);
-	assert.equal((await binding.durable.waitForTask(child, ctx)).state.outcome.status, "aborted");
+	assert.equal((await post(bridge, ping)).status, 403);
 	bridge.activate(binding);
 	assert.equal((await post(bridge, ping)).status, 403);
 	bridge.close();

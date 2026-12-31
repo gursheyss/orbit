@@ -58,6 +58,13 @@ for await (const line of createInterface({ input: process.stdin })) {
 				text = `second page: ${(await step("executor_more", { key: next[1], offset: Number(next[2]) })).slice(0, 60)}`;
 			}
 		}
+		if (last === "BOTH") {
+			const answers = await Promise.all([
+				rpc(server, "tools/call", { name: "pi_codemode", arguments: { code: "return 'from the script'" } }),
+				rpc(server, "tools/call", { name: "executor_capy", arguments: { operation: "captains.list" } }),
+			]);
+			text = `both ${JSON.stringify(answers.map((answer) => answer.result ?? answer.error))}`;
+		}
 		if (last.startsWith("BESIDE "))
 			update({
 				sessionUpdate: "tool_call",

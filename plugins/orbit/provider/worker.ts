@@ -43,7 +43,7 @@ import { acpPlugin } from "../plugin.ts";
 import { startOf } from "../acp/long-text.ts";
 import { AGENT_TITLES } from "../acp/agents.ts";
 import { localProgram } from "../acp/local.ts";
-import { executorGate, ExecutorReplies } from "./executor.ts";
+import { executorCall, executorGate, ExecutorReplies, type LiveExecutor } from "./executor.ts";
 import { executorCatalog, type Binding } from "./bridge-tools.ts";
 import { prepare, checkpoints, type Progress } from "./checkpoints.ts";
 import { createBridge } from "./bridge.ts";
@@ -136,16 +136,34 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 				steps.clear();
 			}
 		});
+		const live: LiveExecutor = (conversation, provider, call) => {
+			const kept = chats.get(`${conversation}/${provider}`);
+			const handed = kept?.chat.handed(call);
+			if (!handed || !kept?.executor || kept.parent === undefined || !enabled.get(provider)?.()) return undefined;
+			return { replies: kept.executor, cancelled: handed.cancelled };
+		};
 		part.contribute(HarnessPlugins, [
 			defineExtension({
 				name: acpPlugin.id("executor-gate"),
 				hooks: [
-					executorGate(
-						agents,
-						(conversation, provider) => {
-							const kept = chats.get(`${conversation}/${provider}`);
-							return kept?.parent !== undefined && enabled.get(provider)?.() ? kept.executor : undefined;
+					hook(GenerationTask, {
+						onRunEnd: (_end, api) => {
+							for (const [id, request] of desk.requests)
+								if (request.conversation === conversationKey(api.conversationId)) desk.requests.delete(id);
+							for (const key of steps.keys()) if (key.startsWith(`${api.conversationId}/`)) steps.delete(key);
+							for (const [key, held] of chats)
+								if (key.startsWith(`${api.conversationId}/`)) {
+									held.release?.();
+									if (held.chat.handing) void held.chat.stop().catch(() => held.chat.close());
+									delete held.release;
+									delete held.parent;
+								}
 						},
+					}),
+					executorGate(
+						() => runtime.value?.session,
+						agents,
+						live,
 						(thing) => [...desk.pin.values()].some((pin) => pin() === thing),
 					),
 				],
@@ -184,7 +202,7 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 			};
 			return {
 				again: againWhen([settings], inUse),
-				tools: inUse(settings.value) ? [stepTool(steps, agents), imageTool(steps)] : [],
+				tools: inUse(settings.value) ? [stepTool(steps, agents), imageTool(steps), executorCall(live)] : [],
 				hooks: [
 					hook(GenerationTask, {
 						beforeRequest: async (_, api, context) => {
@@ -199,18 +217,6 @@ export function serveAgentsHere(host: FacetHost<PiRoamPrincipal>, self: FacetSel
 								provider: model.provider,
 							});
 							return undefined;
-						},
-						onRunEnd: (_end, api) => {
-							for (const [id, request] of desk.requests)
-								if (request.conversation === conversationKey(api.conversationId)) desk.requests.delete(id);
-							for (const key of steps.keys()) if (key.startsWith(`${api.conversationId}/`)) steps.delete(key);
-							for (const [key, held] of chats)
-								if (key.startsWith(`${api.conversationId}/`)) {
-									held.release?.();
-									if (held.chat.handing) void held.chat.stop().catch(() => held.chat.close());
-									delete held.release;
-									delete held.parent;
-								}
 						},
 					}),
 				],
@@ -279,7 +285,6 @@ function provider(
 				durable: harness.durable,
 				enabled: () => desk.enabled.get(launch.thing)?.() === true,
 				conversation: conversationId(conversation),
-				parent,
 				signal: desk.context.abortSignal ?? AbortSignal.any([]),
 			};
 			const route = JSON.stringify(launch.gateway ?? null);
@@ -289,16 +294,22 @@ function provider(
 			const pin = active ? kept?.executor?.pin : launch.bridge === "on" ? currentPin() : undefined;
 			const catalog = active ? kept!.catalog : await executorCatalog(binding, pin);
 			const same = active || (continuing && kept?.executor?.pin === pin && kept?.catalog === catalog);
-			const executor = same ? kept?.executor : catalog && pin ? new ExecutorReplies(pin, currentPin) : undefined;
+			const executor = same
+				? kept?.executor
+				: !continuing && catalog && pin
+					? new ExecutorReplies(pin, currentPin)
+					: undefined;
 			if (
 				kept !== undefined &&
 				(kept.scope !== scope ||
 					kept.nativeYolo !== nativeYolo ||
 					kept.route !== route ||
-					kept.executor?.pin !== executor?.pin ||
-					kept.catalog !== catalog ||
 					Boolean(kept.bridge) !== (launch.bridge === "on") ||
-					(!continuing && (!saved || saved.interruptedThrough !== undefined)))
+					(!continuing &&
+						(kept.executor?.pin !== executor?.pin ||
+							kept.catalog !== catalog ||
+							!saved ||
+							saved.interruptedThrough !== undefined)))
 			) {
 				kept.bridge?.close();
 				await kept.chat.stop();
@@ -348,8 +359,7 @@ function provider(
 					kept.release = kept.bridge.activate({
 						...binding,
 						executor,
-						handOff: (code, origin) => chat.handOff(code, origin),
-						defer: (request, result) => chat.defer(request, result),
+						handOff: (call, origin) => chat.handOff(call, origin),
 					});
 			}
 			clearTimeout(kept.idle);
@@ -488,7 +498,7 @@ function stepTool(steps: Map<string, Step>, agents: ReadonlyMap<string, AgentNam
 			if (step.yielded && step.status === "running") {
 				step.unfinished = true;
 				return {
-					output: [{ type: "text", text: `${step.title || "The agent"}: waiting for Pi to run a script.` }],
+					output: [{ type: "text", text: `${step.title || "The agent"}: waiting for Pi.` }],
 				};
 			}
 			return {

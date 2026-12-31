@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { interruption, unknownOutcome } from "./prompt-outcome.ts";
-import { Handoff, type HandoffResult, lateBlocks, SCRIPT_TOOL } from "./handoff.ts";
+import { Handoff, type HandoffCall, type HandoffResult, lateBlocks } from "./handoff.ts";
 import {
 	type ContentBlock,
 	methods,
@@ -41,7 +41,6 @@ export class Step {
 	input: unknown;
 	yielded = false;
 	unfinished = false;
-	held = false;
 
 	asks: (Permission & { readonly answer: (id: string | undefined) => void }) | undefined;
 
@@ -64,7 +63,6 @@ export class Step {
 				signal?.removeEventListener("abort", aborted);
 			};
 			const look = () => {
-				if (this.held) return;
 				if (this.status === "running" && this.asks === undefined && !this.yielded) return;
 				stop();
 				resolve();
@@ -110,9 +108,7 @@ export class AgentChat {
 	#steps = new Map<string, Step>();
 	#calls = new Set<Handoff>();
 	#yielded = new Set<Step>();
-	#late: { id?: string; blocks: ContentBlock[] }[] = [];
-	#deferred = new Set<Promise<void>>();
-	#held = new Set<Step>();
+	#late: { id: string; blocks: ContentBlock[] }[] = [];
 	#received = new Set<string>();
 	#pictures = new Set<string>();
 	#pictureBytes = 0;
@@ -181,13 +177,13 @@ export class AgentChat {
 	}
 
 	get busy(): boolean {
-		return this.working || this.#calls.size > 0 || this.#deferred.size > 0;
+		return this.working || this.#calls.size > 0;
 	}
 
-	handOff(code: string, origin?: string): Handoff | undefined {
+	handOff(given: HandoffCall, origin?: string): Handoff | undefined {
 		if (this.#turn === undefined) return undefined;
 		const running = [...this.#steps.values()].filter(({ status }) => status === "running");
-		const call = new Handoff(randomUUID(), code, origin);
+		const call = new Handoff(randomUUID(), given, origin);
 		this.#calls.add(call);
 		for (const step of running) this.#yield(step);
 		this.#tell({ kind: "call", call });
@@ -202,21 +198,21 @@ export class AgentChat {
 		for (const call of calls) call.send(beside);
 	}
 
-	#sent(id: string): Handoff | undefined {
+	handed(id: string): Handoff | undefined {
 		return [...this.#calls].find((call) => call.sent && call.id === id);
 	}
 
 	handedOff(id: string): boolean {
-		return this.#sent(id) !== undefined;
+		return this.handed(id) !== undefined;
 	}
 
 	deliver(id: string, result: HandoffResult): void {
-		const call = this.#sent(id);
+		const call = this.handed(id);
 		if (!call) return;
 		this.#calls.delete(call);
 		for (const step of this.#yielded) if (call.owns(step)) this.#yielded.delete(step);
 		if (call.settle(result)) this.#received.add(id);
-		else this.#late.push({ id, blocks: lateBlocks(`${SCRIPT_TOOL}:\n${call.code}`, result) });
+		else this.#late.push({ id, blocks: lateBlocks(call.call, result) });
 		this.#resumeSteps();
 		this.#activity?.();
 	}
@@ -225,40 +221,6 @@ export class AgentChat {
 		this.#calls.delete(call);
 		call.settle(undefined);
 		this.#resumeSteps();
-	}
-
-	defer(request: string, result: Promise<HandoffResult>): void {
-		for (const step of this.#steps.values())
-			if (step.status === "running") {
-				step.held = true;
-				this.#held.add(step);
-			}
-		const wait = result.then((value) => {
-			if (!this.#deferred.delete(wait)) return;
-			this.#late.push({ blocks: lateBlocks(request, value) });
-			this.#releaseSteps();
-			this.#activity?.();
-		});
-		this.#deferred.add(wait);
-	}
-
-	async lateReady(): Promise<void> {
-		if (!this.#late.length && this.#deferred.size) await Promise.race(this.#deferred);
-	}
-
-	dropLate(): void {
-		this.#late = [];
-		this.#deferred.clear();
-		this.#releaseSteps();
-	}
-
-	#releaseSteps(): void {
-		if (this.#deferred.size) return;
-		for (const step of this.#held) {
-			step.held = false;
-			step.changed();
-		}
-		this.#held.clear();
 	}
 
 	get handing(): boolean {
@@ -273,7 +235,7 @@ export class AgentChat {
 		return this.#late
 			.splice(0)
 			.flatMap(({ id, blocks }) => {
-				if (id !== undefined) this.#received.add(id);
+				this.#received.add(id);
 				return blocks;
 			})
 			.map((block) =>
@@ -304,7 +266,7 @@ export class AgentChat {
 		for (const call of this.#calls) call.settle(undefined);
 		this.#calls.clear();
 		this.#yielded.clear();
-		this.dropLate();
+		this.#late = [];
 	}
 
 	get options(): readonly Option[] {
@@ -363,7 +325,7 @@ export class AgentChat {
 				this.#interruptedThrough = undefined;
 			} else {
 				this.waiting = undefined;
-				this.dropLate();
+				this.#late = [];
 				this.#interruptedThrough = through;
 			}
 			this.#inFlight = 0;

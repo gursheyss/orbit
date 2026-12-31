@@ -216,13 +216,14 @@ return ["slow result ${name}", child];`;
 			await ask("EXECUTOR threads.list", /second page: |"error/),
 			/second page: Executor result: characters/,
 		);
+		assert.match(await ask("BOTH", /both /), /from the script.*confirmed/s);
 		await send("EXECUTOR threads.rename");
 		await delay(5_000);
-		assert.deepEqual(hosted.calls, ["threads.list"]);
+		assert.deepEqual(hosted.calls, ["threads.list", "captains.list"]);
 		await answerFirst(/threads\.rename/, { choice: "once" });
 		const approved = await ask(null, /Pi finished/);
 		assert.match(approved, /still running.*Pi finished successfully.*confirmed/s);
-		assert.deepEqual(hosted.calls, ["threads.list", "threads.rename"]);
+		assert.deepEqual(hosted.calls, ["threads.list", "captains.list", "threads.rename"]);
 
 		const before = await prompts();
 		await submit(slow("restart"));

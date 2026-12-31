@@ -1,6 +1,15 @@
 import { hash, randomUUID } from "node:crypto";
-import { type RequestId } from "@earendil-works/pi-roam/v1";
 import {
+	type Context,
+	type JsonValue,
+	type RequestId,
+	type SessionId,
+	SessionRequestWrites,
+	withAbortSignal,
+} from "@earendil-works/pi-roam/v1";
+import { defineTool } from "@earendil-works/pi-roam/v1/worker/harness";
+import {
+	chord,
 	CODEMODE_TOOL_NAME,
 	hook,
 	ToolTask,
@@ -10,14 +19,15 @@ import {
 	type JsonObject,
 	type Tool,
 } from "@earendil-works/pi-roam/v1/worker";
-import { HANDOFF, type HandoffResult } from "../acp/handoff.ts";
+import { EXECUTOR_HANDOFF, HANDOFF, type HandoffResult } from "../acp/handoff.ts";
 import { wordsOf } from "../acp/protocol-parse.ts";
 import { isRecord } from "../acp/values.ts";
-import { PermissionRequest } from "./contract.ts";
+import { EXECUTOR_TOOL, ExecutorArgs, PermissionRequest } from "./contract.ts";
 import type { AgentName } from "../acp/types.ts";
 import type { Interaction } from "./checkpoints.ts";
 
 const prefix = "mcp__executor__";
+const RESUME = `${prefix}resume`;
 const advertised = new Map([
 	[
 		"search",
@@ -70,7 +80,7 @@ export function readOnly(name: string, args: JsonObject) {
 	const path = args.calls.path;
 	return typeof path === "string" && path.startsWith("tools.capy.") && reads.has(path.slice("tools.capy.".length));
 }
-function operation(name: string, args: JsonObject) {
+export function operation(name: string, args: JsonObject) {
 	const action =
 		name === prefix + "capy"
 			? args.operation
@@ -79,7 +89,6 @@ function operation(name: string, args: JsonObject) {
 				: undefined;
 	return typeof action === "string" && /^[A-Za-z0-9_.-]{1,160}$/.test(action) ? action : name.slice(prefix.length);
 }
-const parentPrefix = "orbit-executor:";
 const CODING = new Set(["bash", "powershell", "read", "write", "edit"]);
 export function scriptRefusal(
 	name: string,
@@ -96,84 +105,152 @@ export function scriptRefusal(
 	)
 		return "Orbit subagents use your model and native tools: leave out model, tools and schema";
 }
+export type LiveExecutor = (
+	conversation: string,
+	provider: string,
+	call: string,
+) => { readonly replies: ExecutorReplies; readonly cancelled: AbortSignal } | undefined;
+type Review = { readonly fingerprint: string; readonly request: RequestId };
+const REVIEW = "orbit.executor";
+
+function withdraw(session: SessionId, request: RequestId, context: Context): Promise<void> {
+	return chord(async (ctx) => {
+		await (await ctx.get(SessionRequestWrites, { session })).withdraw({ request }, ctx);
+	}, context).catch(() => {});
+}
+
 export function executorGate(
+	session: () => SessionId | undefined,
 	agents: ReadonlyMap<string, AgentName>,
-	live: (conversation: string, provider: string) => ExecutorReplies | undefined,
+	live: LiveExecutor,
 	hosted: (thing: string) => boolean = () => false,
 ) {
 	return hook(ToolTask, {
 		beforeTool: async (call, api, ctx) => {
 			const parent = call.parent?.callId;
-			if (parent?.startsWith(HANDOFF)) {
-				const tool = (await api.agent(ctx)).callable.find(({ name }) => name === call.name);
+			if (!parent?.startsWith(HANDOFF)) return;
+			const agent = await api.agent(ctx);
+			const tool = agent.callable.find(({ name }) => name === call.name);
+			if (!parent.startsWith(EXECUTOR_HANDOFF)) {
 				const thing = tool && "thing" in tool && typeof tool.thing === "string" ? tool.thing : undefined;
 				const block = scriptRefusal(call.name, call.arguments, thing, hosted);
 				return block ? { block } : undefined;
 			}
-			if (!parent?.startsWith(parentPrefix)) return;
 
-			const agent = await api.agent(ctx);
+			const asked = await api.memo<Review>(REVIEW, ctx);
+			const refuse = async (block: string) => {
+				const at = session();
+				if (asked && at) await withdraw(at, asked.request, ctx);
+				return { block };
+			};
 			const id = agent.model?.provider ?? "";
 			const provider = agents.get(id);
-			const current = live(String(api.conversationId), id);
+			const current = live(String(api.conversationId), id, parent)?.replies;
 			const pin = current?.currentPin();
-			const tool = agent.callable.find(({ name }) => name === call.name);
 			if (
 				!pin ||
-				!current ||
-				parent !== current.parent ||
-				current.pin !== pin ||
+				current?.pin !== pin ||
 				!provider ||
 				!agent.tools.some((t) => t.name === CODEMODE_TOOL_NAME) ||
 				!tool ||
 				!executorTool(tool, pin)
 			)
-				return { block: "Orbit Executor grant changed" };
+				return refuse("Orbit Executor grant changed");
 			if (readOnly(call.name, call.arguments)) return;
-			const resume = call.name === prefix + "resume";
+			const resume = call.name === RESUME;
 			const pending = resume ? current.review(call.arguments) : undefined;
-			if (resume && !pending) return { block: "No matching Executor interaction" };
+			if (resume && !pending) return refuse("No matching Executor interaction");
 			const detail = JSON.stringify(resume ? { pending, proposedAnswer: call.arguments } : call.arguments, null, 2);
-			if (detail.length > 20000)
-				return { block: "Executor request too large for review. Send a smaller operation." };
+			if (detail.length > 20000) return refuse("Executor request too large for review. Send a smaller operation.");
 			const fingerprint = hash("sha256", JSON.stringify([parent, pin, call.name, tool.parameters, detail]));
-			type Review = { fingerprint: string; request: RequestId };
-			let review = await api.memo<Review>("orbit.executor", ctx);
-			if (!review) {
-				const { request, status } = await raiseAsAgents(
-					PermissionRequest,
-					{
-						why: "Orbit · Hosted Executor",
-						input: {
-							agent: provider,
-							title: `Allow Executor ${operation(call.name, call.arguments)} once?`,
-							detail,
-							changes: [],
-							answers: [
-								{ id: "deny", name: "Deny", allows: false },
-								{ id: "once", name: "Allow once", allows: true },
-							],
-						},
-					},
-					withRequestInvocation({ conversationId: api.conversationId, taskId: api.taskId, callId: call.id }, ctx),
-				);
-				if (status !== "open" && status !== "resolved") return { block: "Executor operation not approved" };
-				review = await api.memo("orbit.executor", { fingerprint, request }, ctx);
+			if (asked && asked.fingerprint !== fingerprint) return refuse("Executor operation changed during approval");
+
+			const settled = asked && (await api.readSignal(RequestSettled, asked.request, ctx));
+			if (settled) {
+				const approved =
+					settled.kind === "value" &&
+					settled.value.status === "resolved" &&
+					isRecord(settled.value.result) &&
+					settled.value.result.choice === "once";
+				if (!approved) return { block: "Executor operation not approved" };
+				if (resume && !(await current.consume(call.arguments)))
+					return { block: "Executor interaction is no longer available" };
+				if (current.currentPin() !== pin || live(String(api.conversationId), id, parent)?.replies !== current)
+					return { block: "Executor authorization changed" };
+				return;
 			}
-			if (review.fingerprint !== fingerprint) return { block: "Executor operation changed during approval" };
-			const result = await api.readSignal(RequestSettled, review.request, ctx);
-			if (!result) return { sleep: { signals: [RequestSettled.key(review.request)] } };
-			if (
-				result.kind !== "value" ||
-				result.value.status !== "resolved" ||
-				!isRecord(result.value.result) ||
-				result.value.result.choice !== "once"
-			)
+			const input = {
+				agent: provider,
+				title: `Allow Executor ${operation(call.name, call.arguments)} once?`,
+				detail,
+				changes: [],
+				answers: [
+					{ id: "deny", name: "Deny", allows: false },
+					{ id: "once", name: "Allow once", allows: true },
+				],
+			};
+			const gated = { conversationId: api.conversationId, taskId: api.taskId, callId: call.id };
+			let receipt: Awaited<ReturnType<typeof raiseAsAgents>>;
+			try {
+				receipt = await raiseAsAgents(
+					PermissionRequest,
+					{ why: "Orbit · Hosted Executor", input },
+					withRequestInvocation(gated, ctx),
+				);
+			} catch (error) {
+				if (!asked) throw error;
+				return { sleep: { signals: [RequestSettled.key(asked.request)] } };
+			}
+			if (!asked) await api.memo<Review>(REVIEW, { fingerprint, request: receipt.request }, ctx);
+			if (receipt.status !== "open" && receipt.status !== "resolved")
 				return { block: "Executor operation not approved" };
-			if (resume && !(await current.consume(call.arguments)))
-				return { block: "Executor interaction is no longer available" };
-			if (current.currentPin() !== pin || live(String(api.conversationId), id) !== current)
-				return { block: "Executor authorization changed" };
+			return { sleep: { signals: [RequestSettled.key(receipt.request)] } };
+		},
+	});
+}
+
+export function executorCall(live: LiveExecutor) {
+	const failure = (text: string) => ({ isError: true as const, output: [{ type: "text" as const, text }] });
+	return defineTool({
+		name: EXECUTOR_TOOL,
+		direct: true,
+		scope: "main",
+		callers: ["model"],
+		description: "Reserved: runs a coding agent's hosted Executor call. Never call it.",
+		parameters: ExecutorArgs,
+		execute: async ({ tool, input }, api, context) => {
+			const provider = (await api.agent(context)).model?.provider ?? "";
+			const started = live(String(api.conversationId), provider, api.callId);
+			const ex = started?.replies;
+			const name = executorName(tool);
+			if (!started || !ex || !name) return failure("Not started: Executor is not available here.");
+			const args = input as Record<string, JsonValue>;
+			const wait = withAbortSignal(started.cancelled, context);
+			const release = name === RESUME ? ex.reserve(args) : undefined;
+			if (name === RESUME && !release) return failure("Not started: no matching Executor interaction.");
+			try {
+				const { structuredOutput, diagnostics } = await api.executeTool(name, args, wait, { progress: false });
+				if (structuredOutput === undefined)
+					return failure(
+						diagnostics.some(({ code }) => code === "invalid_arguments")
+							? "Invalid Pi tool arguments. Check the input schema."
+							: "Pi denied or could not complete the Executor call. Do not retry automatically. Check the outcome with the user.",
+					);
+				const { callable } = await api.agent(context);
+				if (
+					live(String(api.conversationId), provider, api.callId)?.replies !== ex ||
+					!callable.some((item) => item.name === name && executorTool(item, ex.currentPin()))
+				)
+					return failure("Executor access changed while this ran. Check its outcome with the user.");
+				const { content, isError } = ex.result(name, args, structuredOutput);
+				await ex.flush();
+				return { output: content, ...(isError ? { isError } : {}) };
+			} catch (error) {
+				if (context.abortSignal?.aborted || !started.cancelled.aborted) throw error;
+				return failure("The agent cancelled this Executor call. Check its outcome with the user.");
+			} finally {
+				release?.();
+			}
 		},
 	});
 }
@@ -204,7 +281,6 @@ export class ExecutorReplies {
 		return true;
 	}
 	readonly #resuming = new Set<string>();
-	readonly parent = parentPrefix + randomUUID();
 	readonly pin: string;
 	constructor(pin: string, currentPin: () => string | undefined = () => pin) {
 		this.currentPin = currentPin;
@@ -259,7 +335,7 @@ export class ExecutorReplies {
 		if (!isRecord(raw) || !Array.isArray(raw.content))
 			return failure("Missing Executor result. Check the operation before retrying.");
 		const value = raw.structuredContent;
-		if (name === prefix + "resume" && typeof args.requestId === "string" && raw.isError !== true)
+		if (name === RESUME && typeof args.requestId === "string" && raw.isError !== true)
 			this.#pending.delete(args.requestId);
 		const paused = isRecord(value) && (value.status === "approval-required" || value.status === "input-required");
 		if (

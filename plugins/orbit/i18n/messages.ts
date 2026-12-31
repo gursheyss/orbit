@@ -22,6 +22,8 @@ export const messages = acpPlugin.messages({
 		step: "Worked",
 		used: (count: number, place: "first" | "later") =>
 			`${place === "first" ? "Took" : "took"} ${count === 1 ? "an action" : `${formatNumber(count)} actions`}`,
+		usedExecutor: (count: number, place: "first" | "later") =>
+			`${place === "first" ? "Used" : "used"} Executor${count === 1 ? "" : ` ${formatNumber(count)} times`}`,
 		agent: "Agent",
 		wantsTo: "Needs your permission",
 	},
@@ -41,6 +43,7 @@ export const messages = acpPlugin.messages({
 		running: (title: string) => title,
 		step: "已處理",
 		used: (count: number, _place: "first" | "later") => `已執行 ${formatNumber(count)} 個動作`,
+		usedExecutor: (count: number, _place: "first" | "later") => `已使用 Executor ${formatNumber(count)} 次`,
 		agent: "Agent",
 		wantsTo: "需要您的同意",
 	},
