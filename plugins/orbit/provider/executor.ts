@@ -117,10 +117,10 @@ export function scriptRefusal(
 			);
 		return tools.some(reachesExecutor) ? "Subagents cannot use Executor: call executor_* yourself" : undefined;
 	}
-	if (name === "pi__subagents__tools__update" && tools === null)
-		return "Give the tools list together with the subagent's Pi model";
-	if (["model", "tools", "schema"].some((key) => args[key] != null))
-		return "Subagents on Orbit models use your model and native tools: leave out model, tools and schema, or choose a Pi model";
+	if (name === "pi__subagents__tools__update" && tools === null && !isRecord(model))
+		return "Give the tools list together with the subagent's model";
+	if (tools != null || args.schema != null)
+		return "Subagents on Orbit models use their own native tools: leave out tools and schema, or choose a Pi model";
 }
 export type LiveExecutor = (
 	conversation: string,

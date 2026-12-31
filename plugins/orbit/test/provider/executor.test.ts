@@ -178,5 +178,9 @@ it("lets a script start subagents on Pi models with listed tools, never with Exe
 		for (const verb of ["spawn", "update"]) assert.ok(ask(verb, { model, tools }));
 	assert.ok(ask("update", { tools: null }));
 	assert.ok(ask("update", { tools: ["read"] }));
-	assert.ok(ask("spawn", { model: { ...model, provider: "orbit" }, tools: ["read"] }));
+	const orbit = { ...model, provider: "orbit" };
+	assert.equal(ask("spawn", { model: orbit }), undefined);
+	assert.equal(ask("update", { model: orbit, tools: null }), undefined);
+	assert.ok(ask("spawn", { model: orbit, tools: ["read"] }));
+	assert.ok(ask("spawn", { model: orbit, schema: {} }));
 });

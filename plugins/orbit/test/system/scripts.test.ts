@@ -179,7 +179,7 @@ return tries;`,
 		for (const reason of [
 			/Use your own tools/,
 			/Use the executor_\* tools/,
-			/Subagents on Orbit models use your model/,
+			/Subagents on Orbit models use their own native tools/,
 		])
 			assert.match(refused, reason);
 		assert.deepEqual(hosted.calls, []);
