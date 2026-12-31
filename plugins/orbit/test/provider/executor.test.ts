@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import type { Tool, CallToolResult } from "@earendil-works/pi-roam/v1/worker";
-import { ExecutorReplies, executorTool, executorName, readOnly } from "../../provider/executor.ts";
+import { ExecutorReplies, executorTool, executorName, readOnly, scriptRefusal } from "../../provider/executor.ts";
 
 const name = "mcp__executor__capy";
 const server = "thing";
@@ -156,4 +156,27 @@ it("restores only unexpired interaction metadata, consumes before dispatch, neve
 	release();
 	assert.deepEqual(saved, []);
 	assert.equal(restarted.reserve(args), undefined);
+});
+
+it("lets a script start subagents on Pi models with listed tools, never with Executor or all tools", () => {
+	const callable = [{ name: "mcp__renamed__call", thing: server }] as unknown as Tool[];
+	const ask = (verb: string, args: object) =>
+		scriptRefusal(
+			`pi__subagents__tools__${verb}`,
+			args as never,
+			undefined,
+			(thing) => thing === server,
+			(provider) => provider !== "orbit",
+			callable,
+		);
+	const model = { provider: "pi", model: "m", thinking: "high" };
+	assert.equal(ask("spawn", { model, tools: ["read", "bash"], schema: {} }), undefined);
+	assert.equal(ask("spawn", { model, tools: [] }), undefined);
+	assert.equal(ask("spawn", { name: "x", model: null }), undefined);
+	assert.equal(ask("update", { model: null }), undefined);
+	for (const tools of [undefined, null, ["mcp__executor"], ["mcp__executor__call"], ["mcp__renamed"]])
+		for (const verb of ["spawn", "update"]) assert.ok(ask(verb, { model, tools }));
+	assert.ok(ask("update", { tools: null }));
+	assert.ok(ask("update", { tools: ["read"] }));
+	assert.ok(ask("spawn", { model: { ...model, provider: "orbit" }, tools: ["read"] }));
 });

@@ -176,7 +176,11 @@ for (const [name, args] of [["bash", { command: "echo no" }], ["mcp__executor__c
 return tries;`,
 			/answer/,
 		);
-		for (const reason of [/Use your own tools/, /Use the executor_\* tools/, /Orbit subagents use your model/])
+		for (const reason of [
+			/Use your own tools/,
+			/Use the executor_\* tools/,
+			/Subagents on Orbit models use your model/,
+		])
 			assert.match(refused, reason);
 		assert.deepEqual(hosted.calls, []);
 		const made = await ask(

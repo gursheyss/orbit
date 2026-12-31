@@ -95,15 +95,32 @@ export function scriptRefusal(
 	args: JsonObject,
 	thing: string | undefined,
 	hosted: (thing: string) => boolean,
+	native: (provider: string) => boolean = () => false,
+	callable: readonly Tool[] = [],
 ) {
 	if (name.startsWith(prefix) || (thing !== undefined && hosted(thing)))
 		return "Use the executor_* tools for Executor: Orbit asks a person before actions";
 	if (CODING.has(name)) return `Use your own tools instead of ${name}`;
-	if (
-		(name === "pi__subagents__tools__spawn" || name === "pi__subagents__tools__update") &&
-		["model", "tools", "schema"].some((key) => args[key] != null)
-	)
-		return "Orbit subagents use your model and native tools: leave out model, tools and schema";
+	if (name !== "pi__subagents__tools__spawn" && name !== "pi__subagents__tools__update") return;
+	const { model, tools } = args;
+	if (isRecord(model) && typeof model.provider === "string" && native(model.provider)) {
+		if (!Array.isArray(tools)) return "Give a subagent on a Pi model an explicit tools list";
+		const reachesExecutor = (given: unknown) =>
+			typeof given !== "string" ||
+			`${given}__`.startsWith(prefix) ||
+			callable.some(
+				(tool) =>
+					(tool.name === given || tool.name.startsWith(`${given}__`)) &&
+					"thing" in tool &&
+					typeof tool.thing === "string" &&
+					hosted(tool.thing),
+			);
+		return tools.some(reachesExecutor) ? "Subagents cannot use Executor: call executor_* yourself" : undefined;
+	}
+	if (name === "pi__subagents__tools__update" && tools === null)
+		return "Give the tools list together with the subagent's Pi model";
+	if (["model", "tools", "schema"].some((key) => args[key] != null))
+		return "Subagents on Orbit models use your model and native tools: leave out model, tools and schema, or choose a Pi model";
 }
 export type LiveExecutor = (
 	conversation: string,
@@ -133,7 +150,14 @@ export function executorGate(
 			const tool = agent.callable.find(({ name }) => name === call.name);
 			if (!parent.startsWith(EXECUTOR_HANDOFF)) {
 				const thing = tool && "thing" in tool && typeof tool.thing === "string" ? tool.thing : undefined;
-				const block = scriptRefusal(call.name, call.arguments, thing, hosted);
+				const block = scriptRefusal(
+					call.name,
+					call.arguments,
+					thing,
+					hosted,
+					(id) => !agents.has(id),
+					agent.callable,
+				);
 				return block ? { block } : undefined;
 			}
 
